@@ -1,0 +1,1322 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import crypto from 'node:crypto';
+import { app, seedTestAdminForE2e } from '../../server';
+import {
+  canAccessSpace,
+  getAllowedSpaceForRole,
+  sanitizePublicSignupRole,
+  canCourierAcceptMissions,
+  LoginRateLimiter,
+  validateMaliPhone,
+  MAX_CLIENTS_LIMIT,
+  MAX_COURIERS_LIMIT,
+  checkRegistrationCapacity,
+} from './security';
+import { estimateBamakoDistanceAndDuration } from './zones';
+import { isServiceRoleKey, isValidSupabaseAnonKey } from './supabase';
+
+test('Security RBAC, public signup sanitization, phone validation & rate limiter', () => {
+  assert.equal(getAllowedSpaceForRole('client'), 'client');
+  assert.equal(getAllowedSpaceForRole('livreur'), 'courier');
+  assert.equal(getAllowedSpaceForRole('admin'), 'admin');
+
+  // Client cannot access admin or courier
+  assert.equal(canAccessSpace('client', 'client'), true);
+  assert.equal(canAccessSpace('client', 'courier'), false);
+  assert.equal(canAccessSpace('client', 'admin'), false);
+
+  // Courier cannot access admin or client
+  assert.equal(canAccessSpace('livreur', 'courier'), true);
+  assert.equal(canAccessSpace('livreur', 'admin'), false);
+  assert.equal(canAccessSpace('livreur', 'client'), false);
+
+  // Cannot escalate to admin on public signup
+  assert.equal(sanitizePublicSignupRole('admin'), 'client');
+  assert.equal(sanitizePublicSignupRole('livreur'), 'livreur');
+
+  // Strict 100,000 registration limit guard for clients and couriers
+  assert.equal(MAX_CLIENTS_LIMIT, 100_000);
+  assert.equal(MAX_COURIERS_LIMIT, 100_000);
+  assert.equal(checkRegistrationCapacity(99_999, MAX_CLIENTS_LIMIT, 'clients').allowed, true);
+  const clientBlocked = checkRegistrationCapacity(100_000, MAX_CLIENTS_LIMIT, 'clients');
+  assert.equal(clientBlocked.allowed, false);
+  assert.match(clientBlocked.error || '', /100.*000 clients/i);
+  assert.equal(checkRegistrationCapacity(100_000, MAX_COURIERS_LIMIT, 'livreurs').allowed, false);
+
+  // Unapproved courier cannot accept missions
+  assert.equal(canCourierAcceptMissions({ status: 'en_attente' }), false);
+  assert.equal(canCourierAcceptMissions({ status: 'rejete' }), false);
+  assert.equal(canCourierAcceptMissions({ status: 'suspendu' }), false);
+  assert.equal(canCourierAcceptMissions({ status: 'approuve' }), true);
+
+  // Mali phone validation
+  assert.equal(validateMaliPhone('+223 76 12 34 56'), true);
+  assert.equal(validateMaliPhone('70112233'), true);
+  assert.equal(validateMaliPhone('123'), false);
+
+  // Service role key must be rejected in frontend
+  assert.equal(isServiceRoleKey('sb_secret_abcdef1234567890abcdef'), true);
+  assert.equal(isValidSupabaseAnonKey('sb_secret_abcdef1234567890abcdef'), false);
+
+  // Rate limiter locks out after max failures
+  const limiter = new LoginRateLimiter(3, 60_000, 120_000);
+  assert.equal(limiter.check('cli@bko.ml').allowed, true);
+  limiter.recordFailure('cli@bko.ml', 1000);
+  limiter.recordFailure('cli@bko.ml', 2000);
+  const locked = limiter.recordFailure('cli@bko.ml', 3000);
+  assert.equal(locked.locked, true);
+  assert.equal(limiter.check('cli@bko.ml', 4000).allowed, false);
+  limiter.recordSuccess('cli@bko.ml');
+  assert.equal(limiter.check('cli@bko.ml', 5000).allowed, true);
+});
+
+test('Bamako distance and duration estimator calculates realistic estimates', () => {
+  const same = estimateBamakoDistanceAndDuration('Commune IV', 'Commune IV');
+  assert.equal(same.crossesRiver, false);
+  assert.ok(same.distanceKm > 0 && same.durationMin > 0);
+
+  const cross = estimateBamakoDistanceAndDuration('Commune IV', 'Commune V');
+  assert.equal(cross.crossesRiver, true);
+  assert.ok(cross.distanceKm >= same.distanceKm);
+});
+
+test('E2E HTTP Lifecycle & Security Hardening Tests (Auth, RBAC, RLS isolation, Zero SQL leak)', async () => {
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  const post = async (endpoint: string, body: unknown, token?: string) => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(`${baseUrl}${endpoint}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    return { status: res.status, data };
+  };
+
+  const get = async (endpoint: string, token?: string) => {
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(`${baseUrl}${endpoint}`, { headers });
+    const data = await res.json();
+    return { status: res.status, data };
+  };
+
+  const sentSmsLog: Array<{ to: string; phone: string; code: string; message: string; sender: string; role: string }> = [];
+  const smsWebhookServer = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += String(chunk);
+    });
+    req.on('end', () => {
+      try {
+        const parsed = JSON.parse(raw || '{}');
+        sentSmsLog.push(parsed);
+      } catch {
+        // ignore malformed json
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  await new Promise<void>((resolve) => smsWebhookServer.listen(0, '127.0.0.1', () => resolve()));
+  const smsAddr = smsWebhookServer.address();
+  assert.ok(smsAddr && typeof smsAddr === 'object');
+  const prevSmsWebhookUrl = process.env.SMS_WEBHOOK_URL;
+  process.env.SMS_WEBHOOK_URL = `http://127.0.0.1:${smsAddr.port}/sms-hook`;
+
+  try {
+    // 0. Unauthenticated access to private endpoints MUST return 401 & Google OAuth URL endpoint must be removed
+    const removedGoogleUrlRes = await fetch(`${baseUrl}/api/auth/google/url`);
+    assert.notEqual(removedGoogleUrlRes.status, 200);
+
+    const authProvidersRes = await get('/api/auth/providers-status');
+    assert.equal(authProvidersRes.status, 200);
+    assert.equal(authProvidersRes.data.clientCourierAuthMethod, 'password');
+    assert.equal(authProvidersRes.data.adminTransitionAvailable, true);
+
+    // Client/Courier SMS OTP & phone-login endpoints MUST be strictly blocked (403)
+    const blockedClientSmsSend = await post('/api/auth/phone-otp/send', {
+      phone: '+223 76 44 55 66',
+      role: 'client',
+      purpose: 'register',
+    });
+    assert.equal(blockedClientSmsSend.status, 403);
+    assert.equal(blockedClientSmsSend.data.error_code, 'SMS_AUTH_DISABLED_FOR_CLIENTS_COURIERS');
+
+    const blockedCourierSmsSend = await post('/api/auth/phone-otp/send', {
+      phone: '+223 71 22 33 44',
+      role: 'livreur',
+      purpose: 'login',
+    });
+    assert.equal(blockedCourierSmsSend.status, 403);
+    assert.equal(blockedCourierSmsSend.data.error_code, 'SMS_AUTH_DISABLED_FOR_CLIENTS_COURIERS');
+
+    const blockedPhoneLogin = await post('/api/auth/phone-login', {
+      phone: '+223 76 44 55 66',
+    });
+    assert.equal(blockedPhoneLogin.status, 403);
+    assert.equal(blockedPhoneLogin.data.error_code, 'SMS_AUTH_DISABLED_FOR_CLIENTS_COURIERS');
+
+    const unauthOrder = await post('/api/orders/create', { pickup_commune: 'Commune IV' });
+    assert.equal(unauthOrder.status, 401);
+
+    const unauthApprove = await post('/api/auth/courier-status', {
+      courierId: 'fake',
+      status: 'approuve',
+      adminRole: 'admin',
+    });
+    assert.equal(unauthApprove.status, 401);
+
+    const unauthStatus = await get('/api/supabase/status');
+    assert.equal(unauthStatus.status, 401);
+
+    // 1. Inscription Client unifiée sécurisée (Téléphone +223 + Mot de passe robuste, sans SMS OTP ni Google)
+    const clientPhone = '+223 76 44 55 66';
+
+    const blockedWeakPassword = await post('/api/auth/register-client', {
+      fullName: 'Aminata Diallo',
+      phone: clientPhone,
+      password: '123',
+      commune: 'Commune IV',
+      quartier: 'Hamdallaye ACI 2000',
+    });
+    assert.equal(blockedWeakPassword.status, 400);
+    assert.equal(blockedWeakPassword.data.error_code, 'WEAK_PASSWORD');
+
+    const cliReg = await post('/api/auth/register-client', {
+      fullName: 'Aminata Diallo',
+      phone: clientPhone,
+      password: 'ClientPass2026!',
+      commune: 'Commune IV',
+      quartier: 'Hamdallaye ACI 2000',
+      role: 'admin', // tentative d'escalade -> forcée à 'client'
+    });
+    assert.equal(cliReg.status, 201);
+    assert.equal(cliReg.data.success, true);
+    assert.equal(cliReg.data.profile.role, 'client');
+    assert.ok(cliReg.data.token);
+
+    // 2. Connexion Client/Livreur unifiée (/api/auth/client-login) par téléphone (+223 ou local) OU e-mail + mot de passe
+    const blockedEmailAdminEndpoint = await post('/api/auth/admin-transition-login', {
+      email: 'client@example.ml',
+      password: 'any',
+    });
+    assert.equal(blockedEmailAdminEndpoint.status, 401);
+
+    // Connexion client par numéro local 8 chiffres + mot de passe
+    const clientLocalPhoneLogin = await post('/api/auth/client-login', {
+      identifier: '76 44 55 66',
+      password: 'ClientPass2026!',
+      rememberMe: true,
+    });
+    assert.equal(clientLocalPhoneLogin.status, 200);
+    assert.equal(clientLocalPhoneLogin.data.success, true);
+    assert.equal(clientLocalPhoneLogin.data.profile.role, 'client');
+    assert.equal(clientLocalPhoneLogin.data.profile.phone, '+22376445566');
+    assert.ok(clientLocalPhoneLogin.data.token);
+    assert.ok(clientLocalPhoneLogin.data.autoLoginToken);
+
+    // Inscription d'un second client avec téléphone + e-mail optionnel + mot de passe
+    const clientWithOptionalEmailPhone = '+223 76 44 55 99';
+    const clientEmail = `client.bko.${Date.now()}@example.ml`;
+    const cli2Reg = await post('/api/auth/register-client', {
+      fullName: 'Mariam Traoré',
+      phone: clientWithOptionalEmailPhone,
+      email: clientEmail,
+      password: 'ClientPass2026!',
+      commune: 'Commune III',
+      quartier: 'Bamako Coura',
+    });
+    assert.equal(cli2Reg.status, 201);
+
+    // Le client ne peut PAS utiliser le portail admin (/api/auth/login ou /api/auth/admin-transition-login)
+    const blockedClientOnAdminEndpoint = await post('/api/auth/login', {
+      email: clientEmail,
+      password: 'ClientPass2026!',
+    });
+    assert.equal(blockedClientOnAdminEndpoint.status, 403);
+    assert.equal(blockedClientOnAdminEndpoint.data.error_code, 'CLIENT_LOGIN_ENDPOINT_REQUIRED');
+
+    // Le second client se connecte avec E-mail + Mot de passe sur /api/auth/client-login
+    const cli2EmailLogin = await post('/api/auth/client-login', {
+      identifier: clientEmail,
+      password: 'ClientPass2026!',
+    });
+    assert.equal(cli2EmailLogin.status, 200);
+    assert.equal(cli2EmailLogin.data.profile.email, clientEmail);
+
+    // Protection force brute sur /api/auth/client-login (5 échecs -> 429)
+    for (let i = 0; i < 5; i++) {
+      const badClientPass = await post('/api/auth/client-login', {
+        identifier: clientEmail,
+        password: 'WrongPassword99',
+      });
+      if (i < 4) assert.equal(badClientPass.status, 401);
+      else assert.equal(badClientPass.status, 429);
+    }
+
+    const clientToken = clientLocalPhoneLogin.data.token as string;
+    const cliLogin = { data: clientLocalPhoneLogin.data };
+    assert.ok(clientToken.startsWith('bko.'));
+
+    // Verify tampered token fails 401 (TEST I)
+    const tamperedToken = `${clientToken.slice(0, -4)}XXXX`;
+    const tamperedMe = await get('/api/auth/me', tamperedToken);
+    assert.equal(tamperedMe.status, 401);
+
+    // 3. Inscription livreur sécurisée (Téléphone + Mot de passe robuste, sans SMS OTP)
+    const c1Phone = '+223 71 22 33 44';
+    const blockedCourierWeakPwd = await post('/api/auth/register-courier', {
+      fullName: 'Bakary Koné',
+      phone: c1Phone,
+      password: 'weak',
+      commune: 'Commune IV',
+      quartier: 'Lafiabougou',
+      vehicleType: 'moto',
+      vehiclePlate: 'ML-4012-AB',
+      driverLicenseNumber: 'PC-BKO-2026-101',
+    });
+    assert.equal(blockedCourierWeakPwd.status, 400);
+    assert.equal(blockedCourierWeakPwd.data.error_code, 'WEAK_PASSWORD');
+
+    const c1Reg = await post('/api/auth/register-courier', {
+      fullName: 'Bakary Koné',
+      phone: c1Phone,
+      password: 'CourierPass2026!',
+      commune: 'Commune IV',
+      quartier: 'Lafiabougou',
+      vehicleType: 'moto',
+      vehiclePlate: 'ML-4012-AB',
+      driverLicenseNumber: 'PC-BKO-2026-101',
+      idDocumentType: 'NINA',
+      idDocumentNumber: 'NINA-1990-001',
+    });
+    assert.equal(c1Reg.status, 201);
+    assert.equal(c1Reg.data.courier.status, 'en_attente');
+    const courier1Id = c1Reg.data.courier.id;
+    const c1Token = c1Reg.data.token as string;
+
+    const c2Phone = '+223 79 88 77 66';
+    const c2Reg = await post('/api/auth/register-courier', {
+      fullName: 'Moussa Coulibaly',
+      phone: c2Phone,
+      password: 'CourierPass2026!',
+      commune: 'Commune V',
+      quartier: 'Badalabougou',
+      vehicleType: 'moto',
+      vehiclePlate: 'ML-9900-CD',
+      driverLicenseNumber: 'PC-BKO-2026-202',
+      idDocumentType: 'NINA',
+      idDocumentNumber: 'NINA-1992-002',
+    });
+    assert.equal(c2Reg.status, 201);
+    const courier2Id = c2Reg.data.courier.id;
+    const c2Token = c2Reg.data.token as string;
+
+    // 6. Création commande par client authentifié
+    const ordCreate = await post(
+      '/api/orders/create',
+      {
+        user_id: cliReg.data.profile.id,
+        client_name: cliReg.data.profile.full_name,
+        client_phone: cliReg.data.profile.phone,
+        pickup_commune: 'Commune IV',
+        pickup_quartier: 'Hamdallaye ACI 2000',
+        pickup_address: 'Place CAN',
+        pickup_contact_name: 'Aminata Diallo',
+        pickup_contact_phone: '+223 76 44 55 66',
+        delivery_commune: 'Commune V',
+        delivery_quartier: 'Badalabougou',
+        delivery_address: 'Rue 14, Porte 8',
+        delivery_contact_name: 'Oumar Keita',
+        delivery_contact_phone: '+223 66 55 44 33',
+        parcel_description: 'Colis électronique scellé',
+        parcel_weight_kg: 1.5,
+        payment_method: 'orange_money',
+      },
+      clientToken
+    );
+    assert.equal(ordCreate.status, 201);
+    const order = ordCreate.data.order;
+    assert.ok(order.tracking_number.startsWith('BKO-'));
+    assert.match(order.otp_code, /^\d{4}$/);
+    assert.ok(order.estimated_distance_km > 0);
+    assert.equal(order.delivery_fee_fcfa, 2000);
+
+    // Unapproved courier MUST be rejected when trying to accept a mission
+    const unapprovedTry = await post(
+      '/api/orders/accept-mission',
+      { orderId: order.id, courierId: courier1Id },
+      c1Token
+    );
+    assert.equal(unapprovedTry.status, 403);
+    assert.equal(unapprovedTry.data.error_code, 'COURIER_NOT_APPROVED');
+
+    // Non-admin client cannot approve courier (even if sending spoofed adminRole: 'admin')
+    const clientApproveTry = await post(
+      '/api/auth/courier-status',
+      { courierId: courier1Id, status: 'approuve', adminRole: 'admin' },
+      clientToken
+    );
+    assert.equal(clientApproveTry.status, 403);
+
+    // Non-admin courier cannot approve courier or read admin supabase status (TEST B / TEST H)
+    const courierApproveTry = await post(
+      '/api/auth/courier-status',
+      { courierId: courier1Id, status: 'approuve', adminRole: 'admin' },
+      c1Token
+    );
+    assert.equal(courierApproveTry.status, 403);
+
+    const clientSbStatus = await get('/api/supabase/status', clientToken);
+    assert.equal(clientSbStatus.status, 403);
+
+    // 4. Validation livreurs par administrateur authentifié (via accès transition admin)
+    const e2eAdminPass = crypto.randomBytes(12).toString('hex');
+    seedTestAdminForE2e('admin@bko-livraison.ml', e2eAdminPass);
+
+    // Mauvais mot de passe admin -> rate-limit test
+    for (let i = 0; i < 5; i++) {
+      const badAdmin = await post('/api/auth/admin-transition-login', {
+        email: 'admin@bko-livraison.ml',
+        password: 'wrong-password',
+      });
+      if (i < 4) assert.equal(badAdmin.status, 401);
+      else assert.equal(badAdmin.status, 429);
+    }
+
+    const adminLogin = await post('/api/auth/admin-transition-login', {
+      email: 'admin-e2e-2@bko-livraison.ml',
+      password: (() => {
+        seedTestAdminForE2e('admin-e2e-2@bko-livraison.ml', e2eAdminPass);
+        return e2eAdminPass;
+      })(),
+    });
+    assert.equal(adminLogin.status, 200);
+    assert.equal(adminLogin.data.profile.role, 'admin');
+    const adminToken = adminLogin.data.token as string;
+
+    // Liaison téléphone administrateur (réservé admin, client bloqué 403)
+    const clientBindTry = await post(
+      '/api/admin/bind-phone',
+      { phone: '+223 70 99 88 77' },
+      clientToken
+    );
+    assert.equal(clientBindTry.status, 403);
+
+    const adminBindOk = await post(
+      '/api/admin/bind-phone',
+      { phone: '+223 70 99 88 77' },
+      adminToken
+    );
+    assert.equal(adminBindOk.status, 200);
+    assert.equal(adminBindOk.data.phone, '+22370998877');
+
+    const clientDocTry = await post(
+      '/api/admin/courier-document-url',
+      { courierId: courier1Id, docType: 'id_document' },
+      clientToken
+    );
+    assert.equal(clientDocTry.status, 403);
+
+    const approve1 = await post(
+      '/api/auth/courier-status',
+      { courierId: courier1Id, status: 'approuve', commissionRatePercent: 75 },
+      adminToken
+    );
+    assert.equal(approve1.status, 200);
+    assert.equal(approve1.data.courier.status, 'approuve');
+    assert.equal(approve1.data.courier.commission_rate_percent, 75);
+
+    const approve2 = await post(
+      '/api/auth/courier-status',
+      { courierId: courier2Id, status: 'approuve' },
+      adminToken
+    );
+    assert.equal(approve2.status, 200);
+
+    // Admin ne peut PAS se connecter via /api/auth/client-login
+    const adminOnClientEndpointTry = await post('/api/auth/client-login', {
+      identifier: 'admin-e2e-2@bko-livraison.ml',
+      password: e2eAdminPass,
+    });
+    assert.equal(adminOnClientEndpointTry.status, 403);
+    assert.equal(adminOnClientEndpointTry.data.error_code, 'ADMIN_LOGIN_SEPARATE');
+
+    // 5. Connexion livreur unifiée (/api/auth/client-login) par téléphone + mot de passe
+    const c1LoginRes = await post('/api/auth/client-login', {
+      identifier: '+223 71 22 33 44',
+      password: 'CourierPass2026!',
+      rememberMe: true,
+    });
+    assert.equal(c1LoginRes.status, 200);
+    assert.equal(c1LoginRes.data.profile.role, 'livreur');
+    assert.equal(c1LoginRes.data.profile.phone, '+22371223344');
+    assert.equal(c1LoginRes.data.courier.id, courier1Id);
+    const c1Login = { data: c1LoginRes.data };
+
+    // 7, 8 & 9. Concurrent mission acceptance: 1 succeeds (200), 1 rejected (409 ALREADY_ASSIGNED)
+    // AND accepted mission payload for courier MUST NOT leak otp_code
+    const [race1, race2] = await Promise.all([
+      post('/api/orders/accept-mission', { orderId: order.id, courierId: courier1Id }, c1Token),
+      post('/api/orders/accept-mission', { orderId: order.id, courierId: courier2Id }, c2Token),
+    ]);
+
+    const statuses = [race1.status, race2.status].sort();
+    assert.deepEqual(statuses, [200, 409]);
+
+    const winnerRes = race1.status === 200 ? race1 : race2;
+    assert.equal(winnerRes.data.order.otp_code, undefined);
+    assert.equal(winnerRes.data.order.confirmation_code, undefined);
+
+    const winnerId = race1.status === 200 ? courier1Id : courier2Id;
+    const winnerToken = race1.status === 200 ? c1Token : c2Token;
+    const loserId = winnerId === courier1Id ? courier2Id : courier1Id;
+    const loserToken = winnerToken === c1Token ? c2Token : c1Token;
+
+    // 10. Confirmation récupération (authorized courier succeeds, loser rejected 403)
+    const badPickup = await post(
+      '/api/orders/update-status',
+      { orderId: order.id, courierId: loserId, newStatus: 'recuperation_effectuee' },
+      loserToken
+    );
+    assert.equal(badPickup.status, 403);
+
+    const pickup = await post(
+      '/api/orders/update-status',
+      { orderId: order.id, courierId: winnerId, newStatus: 'recuperation_effectuee', note: 'Colis récupéré' },
+      winnerToken
+    );
+    assert.equal(pickup.status, 200);
+    assert.equal(pickup.data.order.status, 'recuperation_effectuee');
+    assert.equal(pickup.data.order.otp_code, undefined);
+
+    // 11. Passage en livraison
+    const transit = await post(
+      '/api/orders/update-status',
+      { orderId: order.id, courierId: winnerId, newStatus: 'en_livraison', note: 'En route' },
+      winnerToken
+    );
+    assert.equal(transit.status, 200);
+    assert.equal(transit.data.order.status, 'en_livraison');
+
+    // Cannot mark livree via update-status without OTP
+    const bypassOtp = await post(
+      '/api/orders/update-status',
+      { orderId: order.id, courierId: winnerId, newStatus: 'livree' },
+      winnerToken
+    );
+    assert.equal(bypassOtp.status, 400);
+
+    // 12. Confirmation finale avec OTP (wrong OTP rejected 403, valid OTP succeeds 200)
+    const wrongOtp = await post(
+      '/api/orders/confirm-delivery-otp',
+      { orderId: order.id, courierId: winnerId, otpCode: '0000' },
+      winnerToken
+    );
+    assert.equal(wrongOtp.status, 403);
+    assert.equal(wrongOtp.data.error_code, 'INVALID_OTP');
+
+    const validOtp = await post(
+      '/api/orders/confirm-delivery-otp',
+      { orderId: order.id, courierId: winnerId, otpCode: order.otp_code },
+      winnerToken
+    );
+    assert.equal(validOtp.status, 200);
+    assert.equal(validOtp.data.order.status, 'livree');
+    const expectedEarnings = winnerId === courier1Id ? 1500 : 1400; // 75% (courier1) or 70% (courier2) of 2000 FCFA
+    assert.equal(validOtp.data.courierEarningsFcfa, expectedEarnings);
+
+    // 13. Vérification historique & suivi public sanitizé
+    const trackRes = await fetch(`${baseUrl}/api/tracking/${encodeURIComponent(order.tracking_number)}`);
+    const trackData = await trackRes.json();
+    assert.equal(trackRes.status, 200);
+    assert.equal(trackData.found, true);
+    assert.equal(trackData.status, 'livree');
+    assert.equal(trackData.otp_code, undefined);
+    assert.equal(trackData.status_history.length, 5);
+
+    // 14. Vérification santé (aucune exposition de clé secrète ni détail technique)
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    const healthData = await healthRes.json();
+    assert.equal(healthRes.status, 200);
+    assert.equal(healthData.status, 'ok');
+    assert.equal(JSON.stringify(healthData).includes('sb_secret_'), false);
+
+    // Admin diagnostic status works ONLY with admin token & exposes zero secrets
+    const sbStatusRes = await get('/api/supabase/status', adminToken);
+    assert.equal(sbStatusRes.status, 200);
+    assert.equal(typeof sbStatusRes.data.configured, 'boolean');
+    assert.equal(JSON.stringify(sbStatusRes.data).includes('sb_secret_'), false);
+
+    // 15. Migration SQL endpoint MUST be disabled (404) — TEST H
+    const sqlRes = await fetch(`${baseUrl}/api/supabase/migration-sql`);
+    assert.equal(sqlRes.status, 404);
+
+    // 16. Gestion sécurisée de la Base de Données — Strictement réservée à l'admin (401/403 pour client & livreur)
+    const unauthDb = await get('/api/admin/db/overview');
+    assert.equal(unauthDb.status, 401);
+
+    const clientDb = await get('/api/admin/db/overview', clientToken);
+    assert.equal(clientDb.status, 403);
+
+    const courierDb = await get('/api/admin/db/overview', c1Token);
+    assert.equal(courierDb.status, 403);
+
+    const clientDbRows = await get('/api/admin/db/rows?table=orders', clientToken);
+    assert.equal(clientDbRows.status, 403);
+
+    const adminDbOverview = await get('/api/admin/db/overview', adminToken);
+    assert.equal(adminDbOverview.status, 200);
+    assert.equal(adminDbOverview.data.success, true);
+    assert.ok(Array.isArray(adminDbOverview.data.tables));
+    assert.ok(adminDbOverview.data.tables.some((t: any) => t.table === 'profiles'));
+    assert.ok(adminDbOverview.data.tables.some((t: any) => t.table === 'couriers'));
+
+    const adminDbRows = await get('/api/admin/db/rows?table=couriers&limit=10', adminToken);
+    assert.equal(adminDbRows.status, 200);
+    assert.equal(adminDbRows.data.success, true);
+    assert.ok(adminDbRows.data.rows.length >= 2);
+    // Zero password hashes or service role secrets ever returned
+    assert.equal(JSON.stringify(adminDbRows.data).includes('password_hash'), false);
+    assert.equal(JSON.stringify(adminDbRows.data).includes('sb_secret_'), false);
+
+    // 17. Demande d'informations complémentaires (info_requise) bloque l'accès aux missions
+    const infoReq = await post(
+      '/api/auth/courier-status',
+      {
+        courierId: courier2Id,
+        status: 'info_requise',
+        reason: 'Merci de fournir une photo nette de votre carte grise.',
+      },
+      adminToken
+    );
+    assert.equal(infoReq.status, 200);
+    assert.equal(infoReq.data.courier.status, 'info_requise');
+
+    const blockedInfoCourier = await post(
+      '/api/orders/accept-mission',
+      { orderId: order.id, courierId: courier2Id },
+      c2Token
+    );
+    assert.equal(blockedInfoCourier.status, 403);
+    assert.equal(blockedInfoCourier.data.error_code, 'COURIER_NOT_APPROVED');
+
+    // 18. Historique d'activité livreur & protection contre auto-rétrogradation / suppression sans confirmation
+    const clientActivityTry = await post(
+      '/api/admin/courier-activity',
+      { courierId: courier1Id },
+      clientToken
+    );
+    assert.equal(clientActivityTry.status, 403);
+
+    const adminActivity = await post(
+      '/api/admin/courier-activity',
+      { courierId: courier1Id },
+      adminToken
+    );
+    assert.equal(adminActivity.status, 200);
+    assert.equal(adminActivity.data.success, true);
+
+    const delProtected = await fetch(`${baseUrl}/api/admin/db/row`, {
+      method: 'DELETE',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ table: 'couriers', id: courier1Id, confirmDelete: true }),
+    });
+    assert.equal(delProtected.status, 403);
+
+    const delWithoutConfirm = await fetch(`${baseUrl}/api/admin/db/row`, {
+      method: 'DELETE',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ table: 'expenses', id: 'exp-1', confirmDelete: false }),
+    });
+    assert.equal(delWithoutConfirm.status, 400);
+
+    // 19. Pagination serveur 100k pour Clients & Livreurs (RBAC strict + métadonnées capacité 100 000)
+    const clientTryPaged = await get('/api/admin/clients?page=1&limit=25', clientToken);
+    assert.equal(clientTryPaged.status, 403);
+    const courierTryPaged = await get('/api/admin/couriers?page=1&limit=25', c1Token);
+    assert.equal(courierTryPaged.status, 403);
+
+    const adminPagedClients = await get('/api/admin/clients?page=1&limit=25', adminToken);
+    assert.equal(adminPagedClients.status, 200);
+    assert.equal(adminPagedClients.data.success, true);
+    assert.equal(adminPagedClients.data.capacity, 100000);
+    assert.ok(Array.isArray(adminPagedClients.data.clients));
+
+    const adminPagedCouriers = await get('/api/admin/couriers?page=1&limit=25&status=all', adminToken);
+    assert.equal(adminPagedCouriers.status, 200);
+    assert.equal(adminPagedCouriers.data.success, true);
+    assert.equal(adminPagedCouriers.data.capacity, 100000);
+    assert.ok(adminPagedCouriers.data.total >= 2);
+
+    // 20. Connexion automatique sécurisée Clients & Livreurs (jamais Admin)
+    // Client autoLoginToken & cookie works without password
+    assert.ok(cliLogin.data.autoLoginToken && String(cliLogin.data.autoLoginToken).startsWith('bkoal.'));
+    const clientAutoLogin = await post('/api/auth/auto-login', {
+      autoLoginToken: cliLogin.data.autoLoginToken,
+    });
+    assert.equal(clientAutoLogin.status, 200);
+    assert.equal(clientAutoLogin.data.success, true);
+    assert.equal(clientAutoLogin.data.profile.role, 'client');
+    assert.equal(clientAutoLogin.data.profile.phone, '+22376445566');
+    assert.ok(clientAutoLogin.data.token && String(clientAutoLogin.data.token).startsWith('bko.'));
+
+    // Courier auto-login via Cookie header also restores courier profile
+    const courierAutoToken = c1Login.data.autoLoginToken as string;
+    assert.ok(courierAutoToken && courierAutoToken.startsWith('bkoal.'));
+    const courierAutoRes = await fetch(`${baseUrl}/api/auth/auto-login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: `bko_autologin=${encodeURIComponent(courierAutoToken)}`,
+      },
+      body: JSON.stringify({}),
+    });
+    const courierAutoData = await courierAutoRes.json();
+    assert.equal(courierAutoRes.status, 200);
+    assert.equal(courierAutoData.success, true);
+    assert.equal(courierAutoData.profile.role, 'livreur');
+    assert.equal(courierAutoData.courier.id, courier1Id);
+
+    // Admin CANNOT obtain an auto-login token (strictly client & livreur only)
+    assert.equal(adminLogin.data.autoLoginToken, null);
+    const adminRememberTry = await post('/api/auth/remember-device', {}, adminToken);
+    assert.equal(adminRememberTry.status, 403);
+
+    // Tampered auto-login token is rejected 401
+    const badAutoTry = await post('/api/auth/auto-login', {
+      autoLoginToken: `${courierAutoToken.slice(0, -4)}XXXX`,
+    });
+    assert.equal(badAutoTry.status, 401);
+
+    // Explicit logout clears bko_autologin cookie
+    const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, { method: 'POST' });
+    assert.equal(logoutRes.status, 200);
+    const setCookieHeader = logoutRes.headers.get('set-cookie') || '';
+    assert.match(setCookieHeader, /bko_autologin=;/);
+
+    // 21. Dynamic FAQ endpoint (/api/faq) responds cleanly (200 with Gemini items OR 503 structured error without leaking secrets)
+    const faqRes = await get('/api/faq?category=client');
+    assert.ok([200, 429, 502, 503].includes(faqRes.status));
+    if (faqRes.status === 200) {
+      assert.equal(faqRes.data.success, true);
+      assert.ok(Array.isArray(faqRes.data.items) && faqRes.data.items.length > 0);
+    } else {
+      assert.equal(faqRes.data.success, false);
+      assert.ok(typeof faqRes.data.error === 'string' && faqRes.data.error.length > 0);
+      assert.equal(JSON.stringify(faqRes.data).includes('GEMINI_API_KEY'), false);
+    }
+
+    // 22. Google Maps Platform & Géolocalisation Bamako (Config, Reverse Geocode, Route Estimate, Courier GPS RBAC)
+    const mapsConfigRes = await get('/api/maps/config');
+    assert.equal(mapsConfigRes.status, 200);
+    assert.equal(mapsConfigRes.data.mapId, 'DEMO_MAP_ID');
+    assert.equal(mapsConfigRes.data.region, 'ML');
+    assert.equal(mapsConfigRes.data.language, 'fr');
+
+    const revGeoRes = await post('/api/maps/reverse-geocode', { lat: 12.6345, lng: -8.0265 });
+    assert.equal(revGeoRes.status, 200);
+    assert.equal(revGeoRes.data.success, true);
+    assert.equal(revGeoRes.data.commune, 'Commune IV');
+
+    const routeEstRes = await post('/api/maps/route-estimate', {
+      origin: { lat: 12.6345, lng: -8.0265 },
+      destination: { lat: 12.6132, lng: -7.9912 },
+      travelMode: 'TWO_WHEELER',
+    });
+    assert.equal(routeEstRes.status, 200);
+    assert.equal(routeEstRes.data.success, true);
+    assert.ok(typeof routeEstRes.data.distanceKm === 'number' && routeEstRes.data.distanceKm > 0);
+    assert.ok(typeof routeEstRes.data.durationMin === 'number' && routeEstRes.data.durationMin >= 5);
+
+    // Unauthenticated or Client role MUST be blocked from posting courier GPS location
+    const unauthLocRes = await post('/api/courier/location', { lat: 12.64, lng: -8.01 });
+    assert.equal(unauthLocRes.status, 401);
+
+    const clientLocRes = await post('/api/courier/location', { lat: 12.64, lng: -8.01 }, clientToken);
+    assert.equal(clientLocRes.status, 403);
+
+    const courierLocRes = await post('/api/courier/location', { lat: 12.6355, lng: -8.0211 }, c1Token);
+    assert.equal(courierLocRes.status, 200);
+    assert.equal(courierLocRes.data.success, true);
+    assert.equal(courierLocRes.data.lat, 12.6355);
+    assert.equal(courierLocRes.data.lng, -8.0211);
+
+    // 23. Contrôle & Purge des comptes non vérifiés / non-Google (strictement réservé admin)
+    const clientSummaryTry = await get('/api/admin/unverified-accounts-summary', clientToken);
+    assert.equal(clientSummaryTry.status, 403);
+
+    const clientPurgeTry = await post('/api/admin/purge-unverified-accounts', {}, clientToken);
+    assert.equal(clientPurgeTry.status, 403);
+
+    const adminSummaryRes = await get('/api/admin/unverified-accounts-summary', adminToken);
+    assert.equal(adminSummaryRes.status, 200);
+    assert.equal(adminSummaryRes.data.success, true);
+    assert.equal(typeof adminSummaryRes.data.flaggedCount, 'number');
+
+    const adminPurgeRes = await post('/api/admin/purge-unverified-accounts', {}, adminToken);
+    assert.equal(adminPurgeRes.status, 200);
+    assert.equal(adminPurgeRes.data.success, true);
+    assert.ok(adminPurgeRes.data.protectedStaffCount >= 1);
+
+    // Contrôle diagnostic des secrets côté admin (strictement RBAC 403 pour client, zéro fuite de secret)
+    const clientHealthTry = await get('/api/admin/config-health', clientToken);
+    assert.equal(clientHealthTry.status, 403);
+
+    const adminConfigHealth = await get('/api/admin/config-health', adminToken);
+    assert.equal(adminConfigHealth.status, 200);
+    assert.equal(adminConfigHealth.data.success, true);
+    assert.ok(adminConfigHealth.data.phoneAuth);
+    assert.equal((adminConfigHealth.data as any).googleOAuth, undefined);
+    assert.ok(adminConfigHealth.data.sms);
+
+    // L'administrateur protégé reste connecté et fonctionnel après la purge
+    const adminMeAfterPurge = await get('/api/auth/me', adminToken);
+    assert.equal(adminMeAfterPurge.status, 200);
+    assert.equal(adminMeAfterPurge.data.profile.role, 'admin');
+
+    // 24. Matrice RBAC Admin complète : Admin = 200, Client & Livreur = 403, Anonyme = 401
+    const protectedAdminGetEndpoints = [
+      '/api/admin/clients?page=1&limit=10',
+      '/api/admin/couriers?page=1&limit=10&status=all',
+      '/api/admin/unverified-accounts-summary',
+      '/api/admin/config-health',
+      '/api/admin/db/overview',
+      '/api/admin/db/rows?table=profiles&limit=5',
+      '/api/admin/db/export-csv?table=orders',
+    ];
+
+    for (const endpoint of protectedAdminGetEndpoints) {
+      const anonRes = await fetch(`${baseUrl}${endpoint}`);
+      assert.equal(anonRes.status, 401, `Anonymous ${endpoint} must be 401`);
+
+      const cliRes = await fetch(`${baseUrl}${endpoint}`, {
+        headers: { Authorization: `Bearer ${clientToken}` },
+      });
+      assert.equal(cliRes.status, 403, `Client ${endpoint} must be 403`);
+
+      const courRes = await fetch(`${baseUrl}${endpoint}`, {
+        headers: { Authorization: `Bearer ${c1Token}` },
+      });
+      assert.equal(courRes.status, 403, `Courier ${endpoint} must be 403`);
+
+      const admRes = await fetch(`${baseUrl}${endpoint}`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(admRes.status, 200, `Admin ${endpoint} must be 200`);
+      const text = await admRes.text();
+      assert.equal(text.includes('sb_secret_'), false);
+    }
+
+    // Mutations financières & tarification : Client & Livreur = 403, Admin = 200/201
+    const clientExpTry = await post(
+      '/api/admin/expenses',
+      { title: 'Test fraude', category: 'autres', amount_fcfa: 1000 },
+      clientToken
+    );
+    assert.equal(clientExpTry.status, 403);
+
+    const courierPricingTry = await post(
+      '/api/admin/pricing',
+      { base_fee_fcfa: 100 },
+      c1Token
+    );
+    assert.equal(courierPricingTry.status, 403);
+
+    const adminExpOk = await post(
+      '/api/admin/expenses',
+      { title: 'Carburant flotte audit', category: 'carburant', amount_fcfa: 5000 },
+      adminToken
+    );
+    assert.equal(adminExpOk.status, 201);
+    assert.equal(adminExpOk.data.success, true);
+
+    const adminPricingOk = await post(
+      '/api/admin/pricing',
+      { base_fee_fcfa: 1000 },
+      adminToken
+    );
+    assert.equal(adminPricingOk.status, 200);
+    assert.equal(adminPricingOk.data.success, true);
+
+    // Bootstrap cloisonné par rôle
+    const admBoot = await get('/api/data/bootstrap', adminToken);
+    assert.equal(admBoot.status, 200);
+    assert.equal(admBoot.data.success, true);
+
+    // 25. Headers de sécurité HTTP, CORS sûr (zéro wildcard *) & CSP frame-ancestors AI Studio
+    const secHealthRes = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: 'https://evil-attacker.example' },
+    });
+    assert.equal(secHealthRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(secHealthRes.headers.get('content-security-policy') || '', /frame-ancestors/);
+    assert.equal(secHealthRes.headers.get('access-control-allow-origin'), null);
+
+    // 26. Intégration Zomloa SMS Gateway (remplace SMS_WEBHOOK_URL lorsque ZOMLOA_API_URL + KEY sont définis)
+    const prevZomloaUrl = process.env.ZOMLOA_API_URL;
+    const prevZomloaKey = process.env.ZOMLOA_API_KEY;
+    const zomloaRequests: Array<{ headers: http.IncomingHttpHeaders; body: any }> = [];
+    const zomloaMockServer = http.createServer((req, res) => {
+      let raw = '';
+      req.on('data', (chunk) => {
+        raw += String(chunk);
+      });
+      req.on('end', () => {
+        try {
+          zomloaRequests.push({ headers: req.headers, body: JSON.parse(raw || '{}') });
+        } catch {
+          // ignore
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, id: 'zomloa-e2e-1' }));
+      });
+    });
+    await new Promise<void>((resolve) => zomloaMockServer.listen(0, '127.0.0.1', () => resolve()));
+    const zomAddr = zomloaMockServer.address();
+    assert.ok(zomAddr && typeof zomAddr === 'object');
+    try {
+      process.env.ZOMLOA_API_URL = `http://127.0.0.1:${zomAddr.port}/v1/sms`;
+      process.env.ZOMLOA_API_KEY = 'zomloa-e2e-secret-key';
+      delete process.env.SMS_WEBHOOK_URL;
+
+      const providersStatusRes = await get('/api/auth/providers-status');
+      assert.equal(providersStatusRes.status, 200);
+      assert.equal(providersStatusRes.data.phoneSmsConfigured, true);
+      assert.equal(providersStatusRes.data.smsGatewayConfigured, true);
+      assert.equal(providersStatusRes.data.zomloaConfigured, true);
+
+      // RBAC SMS OTP : Anonyme -> 401, Client -> 403 SMS_AUTH_ADMIN_ONLY, Admin -> 200 via Zomloa
+      const anonZomSend = await post('/api/auth/phone-otp/send', {
+        phone: '+223 77 12 34 56',
+        role: 'admin',
+        purpose: 'admin_bind',
+      });
+      assert.equal(anonZomSend.status, 401);
+
+      const clientZomSend = await post(
+        '/api/auth/phone-otp/send',
+        {
+          phone: '+223 77 12 34 56',
+          role: 'admin',
+          purpose: 'admin_bind',
+        },
+        clientToken
+      );
+      assert.equal(clientZomSend.status, 403);
+      assert.equal(clientZomSend.data.error_code, 'SMS_AUTH_ADMIN_ONLY');
+
+      const zomSendRes = await post(
+        '/api/auth/phone-otp/send',
+        {
+          phone: '+223 77 12 34 56',
+          role: 'admin',
+          purpose: 'admin_bind',
+        },
+        adminToken
+      );
+      assert.equal(zomSendRes.status, 200);
+      assert.equal(zomSendRes.data.provider, 'zomloa');
+      assert.equal(zomloaRequests.length, 1);
+      assert.equal(zomloaRequests[0]?.headers['x-api-key'], 'zomloa-e2e-secret-key');
+      assert.equal(zomloaRequests[0]?.body?.mobiles, '22377123456');
+      assert.match(String(zomloaRequests[0]?.body?.sms || ''), /6\d{5}|\d{6}/);
+      assert.match(String(zomloaRequests[0]?.body?.code || ''), /^\d{6}$/);
+
+      const zomVerifyRes = await post(
+        '/api/auth/phone-otp/verify',
+        {
+          challengeId: zomSendRes.data.challengeId,
+          phone: '+223 77 12 34 56',
+          code: zomloaRequests[0]?.body?.code,
+        },
+        adminToken
+      );
+      assert.equal(zomVerifyRes.status, 200);
+      assert.ok(zomVerifyRes.data.phoneVerificationToken);
+    } finally {
+      if (prevZomloaUrl === undefined) delete process.env.ZOMLOA_API_URL;
+      else process.env.ZOMLOA_API_URL = prevZomloaUrl;
+      if (prevZomloaKey === undefined) delete process.env.ZOMLOA_API_KEY;
+      else process.env.ZOMLOA_API_KEY = prevZomloaKey;
+      process.env.SMS_WEBHOOK_URL = `http://127.0.0.1:${smsAddr.port}/sms-hook`;
+      await new Promise<void>((resolve) => zomloaMockServer.close(() => resolve()));
+    }
+
+    // 27. Protection IDOR sur /api/auth/register-courier-application & assainissement SVG XSS
+    const unauthAppTry = await post('/api/auth/register-courier-application', {
+      userId: courier1Id,
+      fullName: 'Hacker',
+      phone: '+22371223344',
+    });
+    assert.equal(unauthAppTry.status, 401);
+
+    const idorAppTry = await post(
+      '/api/auth/register-courier-application',
+      {
+        userId: 'other-user-victim-uuid',
+        fullName: 'Attaquant',
+        phone: '+22371223344',
+      },
+      c1Token
+    );
+    assert.equal(idorAppTry.status, 403);
+
+    const svgPayload = `data:image/svg+xml;base64,${Buffer.from('<svg onload=alert(1)>').toString('base64')}`;
+    const c3Phone = '+223 75 11 22 33';
+    const c3RegSvgBlocked = await post('/api/auth/register-courier', {
+      fullName: 'Livreur XSS Test',
+      phone: c3Phone,
+      password: 'CourierPass2026!',
+      commune: 'Commune I',
+      quartier: 'Korofina',
+      vehicleType: 'moto',
+      vehiclePlate: 'ML-XSS-01',
+      driverLicenseNumber: 'PC-XSS-01',
+      idDocumentType: 'NINA',
+      idDocumentNumber: 'NINA-XSS-01',
+      profilePhotoUrl: svgPayload,
+    });
+    assert.equal(c3RegSvgBlocked.status, 201);
+    assert.equal(c3RegSvgBlocked.data.courier.profile_photo_url ?? null, null);
+
+    // Upload document endpoint : bloque anonyme (401), client (403) et SVG (400)
+    const uploadUnauth = await post('/api/courier/upload-document', {
+      docType: 'profile_photo',
+      dataUrl: svgPayload,
+    });
+    assert.equal(uploadUnauth.status, 401);
+
+    const uploadClientTry = await post(
+      '/api/courier/upload-document',
+      { docType: 'profile_photo', dataUrl: svgPayload },
+      clientToken
+    );
+    assert.equal(uploadClientTry.status, 403);
+
+    const uploadSvgTry = await post(
+      '/api/courier/upload-document',
+      { docType: 'profile_photo', dataUrl: svgPayload },
+      c1Token
+    );
+    assert.equal(uploadSvgTry.status, 400);
+
+    // 28. Paiements : création facture Orange Money + vérification signature SHA-512 IPN PayDunya
+    const prevPayDunyaMaster = process.env.PAYDUNYA_MASTER_KEY;
+    try {
+      process.env.PAYDUNYA_MASTER_KEY = 'e2e-paydunya-master-secret-2026';
+
+      // Facture directe en mode sans clés complètes (le client propriétaire obtient fallback 'direct')
+      const invoiceClientOk = await post(
+        '/api/payments/create-invoice',
+        { orderId: order.id },
+        clientToken
+      );
+      assert.equal(invoiceClientOk.status, 200);
+      assert.equal(invoiceClientOk.data.provider, 'direct');
+
+      // Autre utilisateur non propriétaire refusé (403)
+      const invoiceStealTry = await post(
+        '/api/payments/create-invoice',
+        { orderId: order.id },
+        c1Token
+      );
+      assert.equal(invoiceStealTry.status, 403);
+
+      // IPN PayDunya avec fausse signature -> 403
+      const forgedIpn = await post('/api/payments/paydunya/ipn', {
+        data: {
+          hash: 'a'.repeat(128),
+          status: 'completed',
+          custom_data: { order_id: order.id },
+        },
+      });
+      assert.equal(forgedIpn.status, 403);
+
+      // IPN PayDunya avec signature SHA-512 valide -> 200
+      const validIpnHash = crypto
+        .createHash('sha512')
+        .update('e2e-paydunya-master-secret-2026')
+        .digest('hex');
+      const validIpn = await post('/api/payments/paydunya/ipn', {
+        data: {
+          hash: validIpnHash,
+          status: 'completed',
+          custom_data: { order_id: order.id },
+          receipt_identifier: 'PDY-E2E-9988',
+        },
+      });
+      assert.equal(validIpn.status, 200);
+      assert.equal(validIpn.data.success, true);
+
+      const ordersAfterIpn = await get('/api/admin/db/rows?table=orders&limit=50', adminToken);
+      assert.equal(ordersAfterIpn.status, 200);
+      const updatedOrder = (ordersAfterIpn.data.rows || []).find((o: any) => o.id === order.id);
+      assert.equal(updatedOrder?.payment_status, 'paye');
+    } finally {
+      if (prevPayDunyaMaster === undefined) delete process.env.PAYDUNYA_MASTER_KEY;
+      else process.env.PAYDUNYA_MASTER_KEY = prevPayDunyaMaster;
+    }
+
+    // 29. Zomloa SMS Gateway v1 : Webhook DLR HMAC-SHA256, Idempotence, Notifications transactionnelles & RBAC Admin
+    const prevZomUrl2 = process.env.ZOMLOA_API_URL;
+    const prevZomKey2 = process.env.ZOMLOA_API_KEY;
+    const prevZomSender2 = process.env.ZOMLOA_SENDER_ID;
+    const prevZomSecret2 = process.env.ZOMLOA_WEBHOOK_SECRET;
+
+    let zomV1Count = 0;
+    const zomV1Server = http.createServer((req, res) => {
+      let raw = '';
+      req.on('data', (chunk) => {
+        raw += String(chunk);
+      });
+      req.on('end', () => {
+        if (req.method === 'GET' && req.url === '/api/v1/gateway/sms/credit') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              responsecode: '200',
+              responsemessage: 'Success',
+              organizationId: 'org-bko-1',
+              credit: 420,
+              packname: 'Pro Mali',
+            })
+          );
+          return;
+        }
+        if (req.method === 'POST' && req.url === '/api/v1/gateway/sms/send') {
+          zomV1Count += 1;
+          const msgId = `zom-tx-${zomV1Count}`;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              responsecode: '200',
+              responsedescription: 'SMS accepted for delivery',
+              messageId: msgId,
+              status: 'SENT',
+              totalUnits: 1,
+            })
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end('{}');
+      });
+    });
+    await new Promise<void>((resolve) => zomV1Server.listen(0, '127.0.0.1', () => resolve()));
+    const zomV1Addr = zomV1Server.address();
+    assert.ok(zomV1Addr && typeof zomV1Addr === 'object');
+
+    try {
+      const whSecret = 'whsec_e2e_zomloa_secret_2026';
+      process.env.ZOMLOA_API_URL = `http://127.0.0.1:${zomV1Addr.port}`;
+      process.env.ZOMLOA_API_KEY = 'zs_live_e2e_api_key_secret';
+      process.env.ZOMLOA_SENDER_ID = 'BKOLivraiso';
+      process.env.ZOMLOA_WEBHOOK_SECRET = whSecret;
+
+      // RBAC /api/admin/zomloa/credit
+      const creditAnon = await get('/api/admin/zomloa/credit');
+      assert.equal(creditAnon.status, 401);
+      const creditClient = await get('/api/admin/zomloa/credit', clientToken);
+      assert.equal(creditClient.status, 403);
+      const creditAdmin = await get('/api/admin/zomloa/credit', adminToken);
+      assert.equal(creditAdmin.status, 200);
+      assert.equal(creditAdmin.data.credit, 420);
+      assert.equal(creditAdmin.data.packname, 'Pro Mali');
+
+      // Création commande déclenche SMS Zomloa avec statut initial SENT (jamais DELIVERED)
+      const orderWithSmsRes = await post(
+        '/api/orders/create',
+        {
+          client_name: 'Client SMS Test',
+          client_phone: clientPhone,
+          pickup_commune: 'Commune III',
+          pickup_quartier: 'ACI 2000',
+          pickup_address: 'Rue 120',
+          pickup_contact_name: 'Client SMS Test',
+          pickup_contact_phone: clientPhone,
+          delivery_commune: 'Commune IV',
+          delivery_quartier: 'Lafiabougou',
+          delivery_address: 'Rue 45',
+          delivery_contact_name: 'Destinataire SMS',
+          delivery_contact_phone: '+223 76 99 88 77',
+          parcel_description: 'Documents urgents',
+          parcel_weight_kg: 1,
+          payment_method: 'especes',
+        },
+        clientToken
+      );
+      assert.equal(orderWithSmsRes.status, 201);
+      await new Promise((r) => setTimeout(r, 80));
+
+      const eventsBeforeDlr = await get('/api/admin/zomloa/events', adminToken);
+      assert.equal(eventsBeforeDlr.status, 200);
+      const sentDispatch = (eventsBeforeDlr.data.dispatches || []).find(
+        (d: any) => d.order_id === orderWithSmsRes.data.order.id
+      );
+      assert.ok(sentDispatch);
+      assert.equal(sentDispatch.delivery_status, 'SENT');
+      assert.ok(sentDispatch.provider_message_id);
+
+      // GET /api/webhooks/zomloa -> 405
+      const getWebhook = await fetch(`${baseUrl}/api/webhooks/zomloa`);
+      assert.equal(getWebhook.status, 405);
+
+      const deliveredPayload = JSON.stringify({
+        event: 'delivered',
+        timestamp: '2026-12-01T11:00:00.000Z',
+        data: {
+          messageId: sentDispatch.provider_message_id,
+          recipientMobile: '22376998877',
+          senderId: 'BKOLivraiso',
+          units: 1,
+          status: 'DELIVERED',
+          deliveredAt: '2026-12-01T11:00:05.000Z',
+          failureReason: null,
+        },
+      });
+
+      // Signature signée avec ZOMLOA_API_KEY au lieu de ZOMLOA_WEBHOOK_SECRET -> 401
+      const wrongSecretSig = crypto
+        .createHmac('sha256', process.env.ZOMLOA_API_KEY)
+        .update(deliveredPayload)
+        .digest('hex');
+      const forgedWebhook = await fetch(`${baseUrl}/api/webhooks/zomloa`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Zomloa-Signature': wrongSecretSig,
+        },
+        body: deliveredPayload,
+      });
+      assert.equal(forgedWebhook.status, 401);
+
+      // Événement non autorisé mais signé -> 403
+      const unsupportedPayload = JSON.stringify({
+        event: 'sms.queued',
+        data: { messageId: 'msg-unsupported', recipientMobile: '22376000000' },
+      });
+      const unsupportedSig = crypto.createHmac('sha256', whSecret).update(unsupportedPayload).digest('hex');
+      const unsupportedWebhook = await fetch(`${baseUrl}/api/webhooks/zomloa`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Zomloa-Signature': unsupportedSig,
+          'X-Zomloa-Event': 'sms.queued',
+        },
+        body: unsupportedPayload,
+      });
+      assert.equal(unsupportedWebhook.status, 403);
+
+      // Webhook valide delivered -> passe le dispatch à DELIVERED + idempotence sur doublon
+      const validSig = crypto.createHmac('sha256', whSecret).update(deliveredPayload).digest('hex');
+      const okWebhook = await fetch(`${baseUrl}/api/webhooks/zomloa`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Zomloa-Signature': validSig,
+          'X-Zomloa-Event': 'sms.delivered',
+        },
+        body: deliveredPayload,
+      });
+      assert.equal(okWebhook.status, 200);
+      const okWebhookData = await okWebhook.json();
+      assert.equal(okWebhookData.duplicate, false);
+      assert.equal(okWebhookData.deliveryStatus, 'DELIVERED');
+
+      // Rejeu en double (idempotence) -> duplicate: true
+      const replayWebhook = await fetch(`${baseUrl}/api/webhooks/zomloa`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Zomloa-Signature': validSig,
+        },
+        body: deliveredPayload,
+      });
+      assert.equal(replayWebhook.status, 200);
+      const replayData = await replayWebhook.json();
+      assert.equal(replayData.duplicate, true);
+
+      // Webhook sms.failed
+      const failedPayload = JSON.stringify({
+        event: 'sms.failed',
+        timestamp: '2026-12-01T11:02:00.000Z',
+        data: {
+          messageId: 'zom-tx-failed-e2e',
+          recipientMobile: '22376000099',
+          status: 'FAILED',
+          failureReason: 'Operator rejected',
+        },
+      });
+      const failedSig = crypto.createHmac('sha256', whSecret).update(failedPayload).digest('hex');
+      const failedRes = await fetch(`${baseUrl}/api/webhooks/zomloa`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Zomloa-Signature': failedSig,
+          'X-Zomloa-Event': 'sms.failed',
+        },
+        body: failedPayload,
+      });
+      assert.equal(failedRes.status, 200);
+      const failedJson = await failedRes.json();
+      assert.equal(failedJson.deliveryStatus, 'FAILED');
+
+      const eventsAfterDlr = await get('/api/admin/zomloa/events', adminToken);
+      assert.equal(eventsAfterDlr.status, 200);
+      const updatedDispatch = (eventsAfterDlr.data.dispatches || []).find(
+        (d: any) => d.provider_message_id === sentDispatch.provider_message_id
+      );
+      assert.equal(updatedDispatch?.delivery_status, 'DELIVERED');
+      assert.equal(
+        (eventsAfterDlr.data.events || []).filter(
+          (e: any) => e.provider_message_id === sentDispatch.provider_message_id
+        ).length,
+        1
+      );
+
+      // Désactivation explicite du webhook -> HTTP 410 (au lieu d'un 500)
+      delete process.env.ZOMLOA_WEBHOOK_SECRET;
+      const disabledWebhookRes = await fetch(`${baseUrl}/api/webhooks/zomloa`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: deliveredPayload,
+      });
+      assert.equal(disabledWebhookRes.status, 410);
+      const disabledWebhookJson = await disabledWebhookRes.json();
+      assert.equal(disabledWebhookJson.disabled, true);
+    } finally {
+      if (prevZomUrl2 === undefined) delete process.env.ZOMLOA_API_URL;
+      else process.env.ZOMLOA_API_URL = prevZomUrl2;
+      if (prevZomKey2 === undefined) delete process.env.ZOMLOA_API_KEY;
+      else process.env.ZOMLOA_API_KEY = prevZomKey2;
+      if (prevZomSender2 === undefined) delete process.env.ZOMLOA_SENDER_ID;
+      else process.env.ZOMLOA_SENDER_ID = prevZomSender2;
+      if (prevZomSecret2 === undefined) delete process.env.ZOMLOA_WEBHOOK_SECRET;
+      else process.env.ZOMLOA_WEBHOOK_SECRET = prevZomSecret2;
+      await new Promise<void>((resolve) => zomV1Server.close(() => resolve()));
+    }
+  } finally {
+    if (prevSmsWebhookUrl === undefined) {
+      delete process.env.SMS_WEBHOOK_URL;
+    } else {
+      process.env.SMS_WEBHOOK_URL = prevSmsWebhookUrl;
+    }
+    await new Promise<void>((resolve) => smsWebhookServer.close(() => resolve()));
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

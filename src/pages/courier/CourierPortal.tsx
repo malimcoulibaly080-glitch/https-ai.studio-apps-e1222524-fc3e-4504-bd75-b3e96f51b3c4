@@ -1,0 +1,1073 @@
+import React, { useState } from 'react';
+import { motion, AnimatePresence } from 'motion/react';
+import { useAuth } from '../../context/AuthContext';
+import { useData } from '../../context/DataContext';
+import { formatFCFA } from '../../lib/currency';
+import { estimateBamakoDistanceAndDuration } from '../../lib/zones';
+import { ORDER_STATUS_LABELS } from '../../lib/tracking';
+import { canCourierAcceptMissions, canAccessSpace } from '../../lib/security';
+import {
+  getCoordinatesForZone,
+  haversineDistanceKm,
+  isValidCoordinatePair,
+} from '../../lib/geolocation';
+import { DeliveryLiveMap } from '../../components/maps/DeliveryLiveMap';
+import {
+  Bike,
+  Clock,
+  CheckCircle2,
+  AlertCircle,
+  MapPin,
+  Phone,
+  DollarSign,
+  PackageCheck,
+  ShieldAlert,
+  ShieldCheck,
+  FileText,
+  KeyRound,
+  X,
+  Navigation,
+  Power,
+  RefreshCw,
+  Crosshair,
+  Map as MapIcon,
+  ArrowRight,
+  Wallet,
+} from 'lucide-react';
+import { Order } from '../../types';
+
+export const CourierPortal: React.FC = () => {
+  const { currentUser, userCourierProfile } = useAuth();
+  const {
+    orders,
+    couriers,
+    updateOrderStatus,
+    acceptMission,
+    confirmDeliveryOtp,
+    setCourierOnline,
+    updateCourierLocation,
+    refreshFromSupabase,
+  } = useData();
+
+  const [activeTab, setActiveTab] = useState<'available' | 'active' | 'earnings'>('available');
+  const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [isGpsSharingEnabled, setIsGpsSharingEnabled] = useState(false);
+  const [gpsNotice, setGpsNotice] = useState<string | null>(null);
+  const [expandedAvailableMapOrderId, setExpandedAvailableMapOrderId] = useState<string | null>(null);
+
+  // Modal for universal 4-digit Client OTP verification
+  const [otpModalOrder, setOtpModalOrder] = useState<Order | null>(null);
+  const [otpInputCode, setOtpInputCode] = useState('');
+  const [otpSubmitting, setOtpSubmitting] = useState(false);
+  const [otpError, setOtpError] = useState<string | null>(null);
+
+  if (!currentUser || !canAccessSpace(currentUser.role, 'courier')) {
+    return (
+      <div className="bg-zinc-950 border border-rose-500/40 rounded-3xl p-6 text-center text-rose-200 text-xs">
+        Accès refusé : espace strictement réservé aux livreurs.
+      </div>
+    );
+  }
+
+  const activeCourier =
+    couriers.find(
+      (c) => c.user_id === currentUser.id || (userCourierProfile?.id && c.id === userCourierProfile.id)
+    ) || userCourierProfile;
+
+  const isApproved = canCourierAcceptMissions(activeCourier);
+  const commissionRate = (activeCourier?.commission_rate_percent || 70) / 100;
+
+  // Live GPS position sharing for approved online couriers
+  React.useEffect(() => {
+    if (!isApproved || !isGpsSharingEnabled) return;
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setGpsNotice('Géolocalisation non supportée par ce navigateur.');
+      return;
+    }
+
+    let lastSentAt = 0;
+    const watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        const now = Date.now();
+        if (now - lastSentAt < 10000) return;
+        lastSentAt = now;
+        const lat = Number(pos.coords.latitude.toFixed(6));
+        const lng = Number(pos.coords.longitude.toFixed(6));
+        updateCourierLocation(lat, lng);
+        setGpsNotice(`GPS actif (${lat.toFixed(4)}, ${lng.toFixed(4)})`);
+      },
+      () => {
+        setGpsNotice('Signal GPS indisponible ou permission refusée.');
+      },
+      { enableHighAccuracy: true, maximumAge: 10000, timeout: 12000 }
+    );
+
+    return () => {
+      navigator.geolocation.clearWatch(watchId);
+    };
+  }, [isApproved, isGpsSharingEnabled, updateCourierLocation]);
+
+  const handleManualGpsRefresh = () => {
+    if (!navigator.geolocation) {
+      setGpsNotice('Géolocalisation non disponible.');
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        const lat = Number(pos.coords.latitude.toFixed(6));
+        const lng = Number(pos.coords.longitude.toFixed(6));
+        await updateCourierLocation(lat, lng);
+        setIsGpsSharingEnabled(true);
+        setGpsNotice(`Position actualisée (${lat.toFixed(4)}, ${lng.toFixed(4)})`);
+      },
+      () => {
+        setGpsNotice('Autorisation GPS refusée. Distance estimée depuis votre commune.');
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 10000 }
+    );
+  };
+
+  const courierCurrentCoords = isValidCoordinatePair(activeCourier?.current_lat, activeCourier?.current_lng)
+    ? { lat: Number(activeCourier!.current_lat), lng: Number(activeCourier!.current_lng) }
+    : activeCourier?.commune
+    ? getCoordinatesForZone(activeCourier.commune)
+    : null;
+
+  // Available missions: only visible if courier is approved, sorted nearest-first when location is known!
+  const availableOrders = isApproved
+    ? orders
+        .filter((o) => (o.status === 'en_attente' || o.status === 'confirmee') && !o.courier_id)
+        .sort((a, b) => {
+          if (!courierCurrentCoords) return 0;
+          const aPickup = isValidCoordinatePair(a.pickup_lat, a.pickup_lng)
+            ? { lat: Number(a.pickup_lat), lng: Number(a.pickup_lng) }
+            : getCoordinatesForZone(a.pickup_commune, a.pickup_quartier);
+          const bPickup = isValidCoordinatePair(b.pickup_lat, b.pickup_lng)
+            ? { lat: Number(b.pickup_lat), lng: Number(b.pickup_lng) }
+            : getCoordinatesForZone(b.pickup_commune, b.pickup_quartier);
+          return haversineDistanceKm(courierCurrentCoords, aPickup) - haversineDistanceKm(courierCurrentCoords, bPickup);
+        })
+    : [];
+
+  // Active missions assigned to this courier
+  const myActiveOrders = activeCourier
+    ? orders.filter(
+        (o) => o.courier_id === activeCourier.id && o.status !== 'livree' && o.status !== 'annulee'
+      )
+    : [];
+
+  // Completed missions history
+  const completedMissions = activeCourier
+    ? orders.filter((o) => o.courier_id === activeCourier.id && o.status === 'livree')
+    : [];
+
+  const totalEarnedFCFA = completedMissions.reduce(
+    (sum, o) => sum + Math.round(o.delivery_fee_fcfa * commissionRate),
+    0
+  );
+
+  const handleAccept = async (orderId: string) => {
+    if (!activeCourier || !isApproved) return;
+    setActionMessage(null);
+    const result = await acceptMission(orderId, activeCourier.id);
+    if (result.success) {
+      setActionMessage({ type: 'success', text: result.message });
+      setActiveTab('active');
+    } else {
+      setActionMessage({ type: 'error', text: result.message });
+    }
+  };
+
+  const handleOpenOtpModal = (order: Order) => {
+    setOtpModalOrder(order);
+    setOtpInputCode('');
+    setOtpError(null);
+  };
+
+  const handleConfirmOtpDelivery = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!otpModalOrder || !activeCourier) return;
+    if (otpInputCode.trim().length !== 4) {
+      setOtpError('Le code OTP client doit comporter exactement 4 chiffres.');
+      return;
+    }
+
+    setOtpSubmitting(true);
+    setOtpError(null);
+
+    const result = await confirmDeliveryOtp(
+      otpModalOrder.id,
+      activeCourier.id,
+      otpInputCode.trim()
+    );
+
+    setOtpSubmitting(false);
+
+    if (result.success) {
+      setActionMessage({ type: 'success', text: result.message });
+      setOtpModalOrder(null);
+      setOtpInputCode('');
+    } else {
+      setOtpError(result.message);
+    }
+  };
+
+  const isInfoRequired =
+    activeCourier?.status === 'info_requise' ||
+    (activeCourier?.status === 'en_attente' &&
+      typeof activeCourier?.rejection_reason === 'string' &&
+      activeCourier.rejection_reason.startsWith('[INFOS REQUISES]'));
+
+  const infoRequestMessage = activeCourier?.rejection_reason
+    ? activeCourier.rejection_reason.replace(/^\[INFOS REQUISES\]\s*/i, '').trim()
+    : '';
+
+  // Gate 1: En attente de validation ou Informations complémentaires requises
+  if (!activeCourier || activeCourier.status === 'en_attente' || activeCourier.status === 'info_requise') {
+    return (
+      <div className="max-w-2xl mx-auto py-2 pb-8">
+        <div className="rounded-3xl bg-zinc-950 border border-zinc-800 overflow-hidden shadow-2xl">
+          <div className="p-6 sm:p-8 border-b border-zinc-800/90 text-center space-y-4">
+            <div
+              className={`w-16 h-16 rounded-2xl flex items-center justify-center mx-auto border ${
+                isInfoRequired
+                  ? 'bg-[#FF4D00]/15 border-[#FF4D00]/40 text-[#FF4D00]'
+                  : 'bg-zinc-900 border-zinc-700 text-[#FF4D00]'
+              }`}
+            >
+              {isInfoRequired ? <AlertCircle className="w-8 h-8" /> : <Clock className="w-8 h-8" />}
+            </div>
+
+            <div className="text-[11px] font-bold uppercase tracking-widest text-[#FF4D00]">
+              {isInfoRequired
+                ? 'Statut · Informations complémentaires requises'
+                : 'Statut · En attente de validation'}
+            </div>
+
+            <h2 className="text-xl sm:text-2xl font-extrabold text-white tracking-tight text-balance">
+              {isInfoRequired
+                ? 'Complément d’informations requis par l’administration'
+                : "Votre compte livreur est en cours d'examen"}
+            </h2>
+
+            {isInfoRequired && infoRequestMessage ? (
+              <div className="bg-zinc-900 border border-[#FF4D00]/40 rounded-2xl p-4 text-left text-xs text-zinc-200 space-y-1">
+                <div className="font-bold uppercase tracking-wider text-[11px] text-[#FF4D00]">
+                  Message de l’administrateur
+                </div>
+                <p className="leading-relaxed text-white font-medium">{infoRequestMessage}</p>
+              </div>
+            ) : (
+              <p className="text-xs sm:text-sm text-zinc-300 leading-relaxed max-w-md mx-auto">
+                Bienvenue chez <strong className="text-white">BKO-Livraison</strong>. Vos documents d&apos;identité, permis de conduire et informations de véhicule sont vérifiés par l&apos;administrateur avant l&apos;activation de vos accès missions.
+              </p>
+            )}
+          </div>
+
+          <div className="bg-white text-zinc-950 p-6 sm:p-7 space-y-4">
+            <div className="rounded-2xl bg-zinc-50 p-4 border border-zinc-200 text-left text-xs space-y-2.5">
+              <h3 className="font-extrabold text-zinc-950 flex items-center gap-1.5">
+                <FileText className="w-4 h-4 text-[#FF4D00]" /> Dossier soumis pour vérification
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-zinc-600">
+                <p>
+                  Nom : <strong className="text-zinc-950">{activeCourier?.full_name || currentUser?.full_name}</strong>
+                </p>
+                <p>
+                  Téléphone : <strong className="text-zinc-950 font-mono">{activeCourier?.phone || currentUser?.phone}</strong>
+                </p>
+                <p>
+                  Véhicule : <strong className="text-zinc-950 uppercase">{activeCourier?.vehicle_type || 'Moto'}</strong>
+                </p>
+                <p>
+                  Immatriculation : <strong className="text-zinc-950 font-mono">{activeCourier?.vehicle_plate || 'N/A'}</strong>
+                </p>
+                <p>
+                  Permis N° : <strong className="text-zinc-950 font-mono">{activeCourier?.driver_license_number || 'N/A'}</strong>
+                </p>
+                <p>
+                  Pièce ID :{' '}
+                  <strong className="text-zinc-950 font-mono">
+                    {activeCourier?.id_document_type || 'NINA'} · {activeCourier?.id_document_number || 'Fourni'}
+                  </strong>
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3.5 bg-zinc-950 rounded-2xl text-zinc-200 text-xs flex items-center gap-2.5 text-left">
+              <ShieldAlert className="w-5 h-5 shrink-0 text-[#FF4D00]" />
+              <span>
+                <strong className="text-white">Contrôle de sécurité actif :</strong> Un livreur non approuvé ne peut ni voir ni accepter de courses.
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => refreshFromSupabase()}
+              className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-[#FF4D00] hover:bg-orange-500 text-white rounded-xl text-xs font-extrabold transition shadow-lg shadow-orange-950/20 active:scale-[0.98]"
+            >
+              <RefreshCw className="w-4 h-4" /> Vérifier si ma candidature a été acceptée
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Gate 2: Rejeté ou Suspendu
+  if (activeCourier.status === 'rejete' || activeCourier.status === 'suspendu') {
+    return (
+      <div className="max-w-xl mx-auto py-2 pb-8">
+        <div className="bg-zinc-950 border border-zinc-800 rounded-3xl p-8 text-center space-y-4 shadow-2xl">
+          <div className="w-14 h-14 rounded-2xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-400 mx-auto">
+            <AlertCircle className="w-8 h-8" />
+          </div>
+          <div className="text-[11px] font-bold uppercase tracking-widest text-rose-400">
+            Statut · {activeCourier.status === 'rejete' ? 'Rejeté' : 'Suspendu'}
+          </div>
+          <h2 className="text-xl font-extrabold text-white tracking-tight">
+            Accès aux livraisons {activeCourier.status === 'rejete' ? 'Refusé' : 'Suspendu'}
+          </h2>
+          <p className="text-xs sm:text-sm text-zinc-300 leading-relaxed">
+            {activeCourier.rejection_reason ||
+              'Veuillez contacter la direction BKO-Livraison à Hamdallaye ACI 2000.'}
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  const isOnline = activeCourier.is_online !== false;
+  const firstName = (activeCourier.full_name || 'Coursier').trim().split(' ')[0];
+
+  // Approved Courier Operational Dashboard
+  return (
+    <div className="space-y-6 pb-8">
+      {/* Zone Cockpit Terrain (Noir Obsidienne + Orange BKO + Statut Disponibilité) */}
+      <section className="relative overflow-hidden rounded-3xl bg-zinc-950 border border-zinc-800/90 p-5 sm:p-7 shadow-2xl">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute -top-24 -right-20 h-64 w-64 rounded-full bg-[#FF4D00]/15 blur-3xl"
+        />
+
+        <div className="relative z-10 flex flex-col gap-5">
+          <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-5">
+            {/* Courier identity & real metadata */}
+            <div className="flex items-start sm:items-center gap-3.5 min-w-0">
+              {activeCourier.profile_photo_url && activeCourier.profile_photo_url.startsWith('data:image/') ? (
+                <img
+                  src={activeCourier.profile_photo_url}
+                  alt={activeCourier.full_name}
+                  referrerPolicy="no-referrer"
+                  className="w-14 h-14 rounded-2xl object-cover border-2 border-[#FF4D00] shrink-0"
+                />
+              ) : (
+                <div className="w-14 h-14 rounded-2xl bg-[#FF4D00]/15 border border-[#FF4D00]/40 flex items-center justify-center text-[#FF4D00] shrink-0">
+                  <Bike className="w-7 h-7" />
+                </div>
+              )}
+
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
+                  <span className="inline-flex items-center gap-1 font-bold text-[#FF4D00]">
+                    <ShieldCheck className="w-3.5 h-3.5" /> Livreur approuvé
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="uppercase font-semibold text-zinc-300">
+                    {activeCourier.vehicle_type} ({activeCourier.vehicle_plate})
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>{activeCourier.commune}</span>
+                </div>
+
+                <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-white truncate">
+                  Terrain, {firstName}
+                </h1>
+
+                {gpsNotice && (
+                  <p className="text-[11px] font-mono text-zinc-400 truncate">{gpsNotice}</p>
+                )}
+              </div>
+            </div>
+
+            {/* Availability & GPS field controls */}
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setCourierOnline(activeCourier.id, !isOnline)}
+                aria-pressed={isOnline}
+                className={`min-h-[44px] inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-extrabold border transition active:scale-[0.98] whitespace-nowrap ${
+                  isOnline
+                    ? 'bg-emerald-500 text-zinc-950 border-emerald-400 shadow-lg shadow-emerald-950/30 hover:bg-emerald-400'
+                    : 'bg-zinc-900 text-zinc-200 border-zinc-700 hover:border-zinc-500'
+                }`}
+              >
+                <Power className="w-4 h-4" />
+                <span>{isOnline ? 'En ligne · Disponible' : 'Hors ligne'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (isGpsSharingEnabled) {
+                    setIsGpsSharingEnabled(false);
+                    setGpsNotice('Partage GPS direct mis en pause.');
+                  } else {
+                    handleManualGpsRefresh();
+                  }
+                }}
+                aria-pressed={isGpsSharingEnabled}
+                className={`min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold border transition active:scale-[0.98] whitespace-nowrap ${
+                  isGpsSharingEnabled
+                    ? 'bg-[#FF4D00] text-white border-[#FF4D00]'
+                    : 'bg-zinc-900 text-zinc-200 border-zinc-700 hover:border-[#FF4D00]/60'
+                }`}
+              >
+                <Crosshair className="w-3.5 h-3.5" />
+                <span>{isGpsSharingEnabled ? 'GPS Live actif' : 'Activer GPS Live'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleManualGpsRefresh}
+                className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-900 border border-zinc-700 text-zinc-200 hover:text-white hover:border-zinc-500 text-xs font-semibold transition active:scale-[0.98] whitespace-nowrap"
+                title="Actualiser ma position GPS"
+              >
+                <RefreshCw className="w-3.5 h-3.5 text-[#FF4D00]" />
+                <span>Ma position</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Bottom bar: 3-tab operational selector + real stats */}
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pt-4 border-t border-zinc-800/80">
+            <div className="flex items-center gap-1.5 bg-zinc-900/95 p-1.5 rounded-2xl border border-zinc-800 overflow-x-auto max-w-full">
+              <button
+                type="button"
+                onClick={() => setActiveTab('available')}
+                className={`min-h-[44px] shrink-0 whitespace-nowrap flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition ${
+                  activeTab === 'available'
+                    ? 'bg-[#FF4D00] text-white shadow-md shadow-orange-950/50'
+                    : 'text-zinc-300 hover:text-white hover:bg-zinc-800/70'
+                }`}
+              >
+                <Navigation className="w-4 h-4" />
+                <span>Missions ({availableOrders.length})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('active')}
+                className={`min-h-[44px] shrink-0 whitespace-nowrap flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition ${
+                  activeTab === 'active'
+                    ? 'bg-[#FF4D00] text-white shadow-md shadow-orange-950/50'
+                    : 'text-zinc-300 hover:text-white hover:bg-zinc-800/70'
+                }`}
+              >
+                <Bike className="w-4 h-4" />
+                <span>Mes Courses ({myActiveOrders.length})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('earnings')}
+                className={`min-h-[44px] shrink-0 whitespace-nowrap flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition ${
+                  activeTab === 'earnings'
+                    ? 'bg-[#FF4D00] text-white shadow-md shadow-orange-950/50'
+                    : 'text-zinc-300 hover:text-white hover:bg-zinc-800/70'
+                }`}
+              >
+                <Wallet className="w-4 h-4" />
+                <span className="font-mono tabular-nums">Gains ({formatFCFA(totalEarnedFCFA)})</span>
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4 text-xs text-zinc-400">
+              <span>
+                Part livreur : <strong className="text-white font-mono tabular-nums">{Math.round(commissionRate * 100)}%</strong>
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                Courses terminées : <strong className="text-white font-mono tabular-nums">{completedMissions.length}</strong>
+              </span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Action banner feedback */}
+      {actionMessage && (
+        <div
+          className={`p-4 rounded-2xl border flex items-center justify-between gap-3 text-xs shadow-lg ${
+            actionMessage.type === 'success'
+              ? 'bg-zinc-950 border-emerald-500/50 text-emerald-200'
+              : 'bg-zinc-950 border-rose-500/50 text-rose-200'
+          }`}
+        >
+          <div className="flex items-center gap-2.5">
+            {actionMessage.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
+            ) : (
+              <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
+            )}
+            <span className="font-medium">{actionMessage.text}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionMessage(null)}
+            aria-label="Fermer le message"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center text-zinc-400 hover:text-white rounded-xl hover:bg-zinc-900 font-bold"
+          >
+            ×
+          </button>
+        </div>
+      )}
+
+      {/* Offline prompt banner when courier is offline */}
+      {!isOnline && (
+        <div className="rounded-2xl bg-white text-zinc-950 border border-zinc-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-md">
+          <div className="flex items-center gap-3 text-xs">
+            <div className="w-10 h-10 rounded-xl bg-zinc-950 text-[#FF4D00] flex items-center justify-center shrink-0">
+              <Power className="w-5 h-5" />
+            </div>
+            <div>
+              <p className="font-extrabold text-zinc-950">Votre statut est actuellement « Hors ligne »</p>
+              <p className="text-zinc-600 mt-0.5">
+                Activez votre disponibilité pour signaler votre présence sur le réseau de Bamako.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setCourierOnline(activeCourier.id, true)}
+            className="min-h-[44px] px-4 py-2 rounded-xl bg-[#FF4D00] hover:bg-orange-500 text-white text-xs font-extrabold transition shrink-0"
+          >
+            Passer En ligne
+          </button>
+        </div>
+      )}
+
+      <AnimatePresence mode="wait">
+        {/* TAB 1: MISSIONS DISPONIBLES */}
+        {activeTab === 'available' && (
+          <motion.div
+            key="courier-available"
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -6 }}
+            transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+            className="space-y-4"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 px-1">
+              <h2 className="text-base sm:text-lg font-extrabold text-white tracking-tight">
+                Missions disponibles à Bamako ({availableOrders.length})
+              </h2>
+              <span className="text-xs text-zinc-400">
+                Attribution atomique exclusive · Triées par proximité
+              </span>
+            </div>
+
+            {availableOrders.length === 0 ? (
+              <div className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl p-8 sm:p-10 text-center space-y-3 shadow-xl">
+                <div className="w-14 h-14 rounded-2xl bg-zinc-100 border border-zinc-200 flex items-center justify-center mx-auto">
+                  <PackageCheck className="w-7 h-7 text-[#FF4D00]" />
+                </div>
+                <h3 className="text-base font-extrabold text-zinc-950">
+                  Aucune mission disponible pour l’instant
+                </h3>
+                <p className="text-xs text-zinc-500 max-w-sm mx-auto leading-relaxed">
+                  Dès qu’un client confirme une expédition, elle apparaît ici en temps réel avec votre gain net et la distance estimée.
+                </p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                {availableOrders.map((ord) => {
+                  const courierCommission = Math.round(ord.delivery_fee_fcfa * commissionRate);
+                  const est = estimateBamakoDistanceAndDuration(ord.pickup_commune, ord.delivery_commune);
+                  const distanceKm = ord.estimated_distance_km || est.distanceKm;
+                  const durationMin = ord.estimated_duration_min || est.durationMin;
+                  const pickupAnchor = isValidCoordinatePair(ord.pickup_lat, ord.pickup_lng)
+                    ? { lat: Number(ord.pickup_lat), lng: Number(ord.pickup_lng) }
+                    : getCoordinatesForZone(ord.pickup_commune, ord.pickup_quartier);
+                  const approachKm = courierCurrentCoords
+                    ? haversineDistanceKm(courierCurrentCoords, pickupAnchor)
+                    : null;
+                  const isMapOpen = expandedAvailableMapOrderId === ord.id;
+
+                  return (
+                    <article
+                      key={ord.id}
+                      className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl p-5 sm:p-6 flex flex-col justify-between gap-4 shadow-xl transition hover:border-[#FF4D00]/60"
+                    >
+                      <div className="space-y-4">
+                        {/* Header: tracking + gain net */}
+                        <div className="flex items-start justify-between gap-3 border-b border-zinc-100 pb-4">
+                          <div className="min-w-0">
+                            <span className="font-mono font-black text-sm text-[#FF4D00] block">
+                              {ord.tracking_number}
+                            </span>
+                            <p className="text-sm text-zinc-950 font-extrabold mt-0.5 leading-snug">
+                              {ord.parcel_description}
+                            </p>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <span className="text-[11px] font-medium text-zinc-500 block font-mono tabular-nums">
+                              Course {formatFCFA(ord.delivery_fee_fcfa)}
+                            </span>
+                            <span className="font-mono text-xl font-black text-emerald-700 tabular-nums block">
+                              +{formatFCFA(courierCommission)}
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Metrics & map toggle bar */}
+                        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 bg-zinc-950 text-white rounded-2xl text-xs">
+                          <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
+                            <span className="inline-flex items-center gap-1.5 font-bold text-white">
+                              <Navigation className="w-3.5 h-3.5 text-[#FF4D00]" />
+                              {distanceKm} km · ~{durationMin} min
+                            </span>
+                            {approachKm !== null && (
+                              <span className="text-emerald-400 font-semibold">
+                                · Approche {approachKm} km
+                              </span>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedAvailableMapOrderId((prev) => (prev === ord.id ? null : ord.id))
+                            }
+                            className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[#FF4D00] text-[11px] font-bold transition"
+                          >
+                            <MapIcon className="w-3.5 h-3.5" />
+                            <span>{isMapOpen ? 'Masquer carte' : 'Voir carte'}</span>
+                          </button>
+                        </div>
+
+                        {isMapOpen && (
+                          <DeliveryLiveMap
+                            pickupCommune={ord.pickup_commune}
+                            pickupQuartier={ord.pickup_quartier}
+                            pickupLat={ord.pickup_lat}
+                            pickupLng={ord.pickup_lng}
+                            deliveryCommune={ord.delivery_commune}
+                            deliveryQuartier={ord.delivery_quartier}
+                            deliveryLat={ord.delivery_lat}
+                            deliveryLng={ord.delivery_lng}
+                            courierLat={courierCurrentCoords?.lat}
+                            courierLng={courierCurrentCoords?.lng}
+                            courierName={activeCourier.full_name}
+                            heightClass="h-44"
+                          />
+                        )}
+
+                        {/* Route steps */}
+                        <div className="space-y-2.5 text-xs">
+                          <div className="p-3 bg-zinc-50 rounded-2xl border border-zinc-200">
+                            <span className="text-[#FF4D00] font-extrabold flex items-center gap-1.5 text-[11px] uppercase tracking-wider">
+                              <MapPin className="w-3.5 h-3.5" /> Ramassage · {ord.pickup_commune} ({ord.pickup_quartier})
+                            </span>
+                            <p className="text-zinc-800 font-medium mt-1">{ord.pickup_address}</p>
+                          </div>
+                          <div className="p-3 bg-zinc-50 rounded-2xl border border-zinc-200">
+                            <span className="text-emerald-700 font-extrabold flex items-center gap-1.5 text-[11px] uppercase tracking-wider">
+                              <MapPin className="w-3.5 h-3.5" /> Livraison · {ord.delivery_commune} ({ord.delivery_quartier})
+                            </span>
+                            <p className="text-zinc-800 font-medium mt-1">{ord.delivery_address}</p>
+                          </div>
+                        </div>
+
+                        {/* Payment & COD info */}
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-600 pt-1">
+                          <span>
+                            Règlement :{' '}
+                            <strong className="text-zinc-950 uppercase">
+                              {ord.payment_method.replace('_', ' ')}
+                            </strong>
+                          </span>
+                          {ord.cod_amount_fcfa && ord.cod_amount_fcfa > 0 ? (
+                            <span className="text-amber-700 font-bold font-mono tabular-nums">
+                              Encaissement vendeur : {formatFCFA(ord.cod_amount_fcfa)}
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => handleAccept(ord.id)}
+                        className="w-full min-h-[52px] py-3 px-4 bg-[#FF4D00] hover:bg-orange-500 text-white font-extrabold rounded-2xl text-sm transition shadow-lg shadow-orange-950/25 flex items-center justify-center gap-2 active:scale-[0.98]"
+                      >
+                        <Bike className="w-4 h-4" />
+                        <span className="font-mono tabular-nums">
+                          Accepter la mission (+{formatFCFA(courierCommission)})
+                        </span>
+                        <ArrowRight className="w-4 h-4" />
+                      </button>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </motion.div>
+        )}
+
+        {/* TAB 2: MES COURSES EN COURS */}
+        {activeTab === 'active' && (
+          <motion.div
+            key="courier-active"
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -6 }}
+            transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+            className="space-y-4"
+          >
+            <div className="flex items-center justify-between px-1">
+              <h2 className="text-base sm:text-lg font-extrabold text-white tracking-tight">
+                Mes Missions en Cours ({myActiveOrders.length})
+              </h2>
+            </div>
+
+            {myActiveOrders.length === 0 ? (
+              <div className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl p-8 sm:p-10 text-center space-y-3 shadow-xl">
+                <div className="w-14 h-14 rounded-2xl bg-zinc-100 border border-zinc-200 flex items-center justify-center mx-auto">
+                  <PackageCheck className="w-7 h-7 text-[#FF4D00]" />
+                </div>
+                <h3 className="text-base font-extrabold text-zinc-950">Aucune course active actuellement</h3>
+                <p className="text-xs text-zinc-500 max-w-sm mx-auto leading-relaxed">
+                  Consultez l’onglet « Missions » pour prendre en charge une livraison à Bamako.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('available')}
+                  className="min-h-[44px] inline-flex items-center gap-2 px-5 py-2.5 bg-[#FF4D00] hover:bg-orange-500 text-white rounded-xl text-xs font-extrabold transition mt-2 shadow-md"
+                >
+                  <Navigation className="w-4 h-4" /> Voir les missions disponibles
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                {myActiveOrders.map((ord) => {
+                  const commission = Math.round(ord.delivery_fee_fcfa * commissionRate);
+                  const est = estimateBamakoDistanceAndDuration(ord.pickup_commune, ord.delivery_commune);
+
+                  return (
+                    <article
+                      key={ord.id}
+                      className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl p-5 sm:p-6 space-y-4 shadow-xl"
+                    >
+                      <div className="flex items-start justify-between gap-3 border-b border-zinc-100 pb-4">
+                        <div className="min-w-0">
+                          <span className="font-mono font-black text-sm text-[#FF4D00] block">
+                            {ord.tracking_number}
+                          </span>
+                          <p className="text-sm text-zinc-950 font-extrabold mt-0.5">
+                            {ord.parcel_description}
+                          </p>
+                          <span className="text-xs font-mono text-zinc-500 tabular-nums mt-0.5 block">
+                            Distance estimée : {ord.estimated_distance_km || est.distanceKm} km
+                          </span>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <span className="text-[11px] text-zinc-500 block font-medium">Ma Commission</span>
+                          <span className="font-mono text-lg font-black text-emerald-700 tabular-nums">
+                            +{formatFCFA(commission)}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Embedded Live Navigation Map & Turn-by-Turn Google Maps Links */}
+                      <DeliveryLiveMap
+                        pickupCommune={ord.pickup_commune}
+                        pickupQuartier={ord.pickup_quartier}
+                        pickupLat={ord.pickup_lat}
+                        pickupLng={ord.pickup_lng}
+                        deliveryCommune={ord.delivery_commune}
+                        deliveryQuartier={ord.delivery_quartier}
+                        deliveryLat={ord.delivery_lat}
+                        deliveryLng={ord.delivery_lng}
+                        courierLat={courierCurrentCoords?.lat}
+                        courierLng={courierCurrentCoords?.lng}
+                        courierName={activeCourier.full_name}
+                        heightClass="h-48"
+                        showNavigationButtons
+                      />
+
+                      <div className="space-y-2.5 text-xs">
+                        <div className="p-3.5 bg-zinc-50 rounded-2xl border border-zinc-200">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[#FF4D00] font-extrabold flex items-center gap-1.5">
+                              <MapPin className="w-3.5 h-3.5 shrink-0" />
+                              <span>1. Ramassage : {ord.pickup_commune} ({ord.pickup_quartier})</span>
+                            </span>
+                            <a
+                              href={`tel:${ord.pickup_contact_phone}`}
+                              className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 bg-zinc-950 hover:bg-zinc-800 text-white rounded-xl text-[11px] font-bold font-mono transition shrink-0"
+                            >
+                              <Phone className="w-3.5 h-3.5 text-[#FF4D00]" /> Appeler
+                            </a>
+                          </div>
+                          <p className="text-zinc-950 font-bold mt-1.5">{ord.pickup_contact_name}</p>
+                          <p className="text-zinc-600 mt-0.5">{ord.pickup_address}</p>
+                        </div>
+
+                        <div className="p-3.5 bg-zinc-50 rounded-2xl border border-zinc-200">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-emerald-700 font-extrabold flex items-center gap-1.5">
+                              <MapPin className="w-3.5 h-3.5 shrink-0" />
+                              <span>2. Livraison : {ord.delivery_commune} ({ord.delivery_quartier})</span>
+                            </span>
+                            <a
+                              href={`tel:${ord.delivery_contact_phone}`}
+                              className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-700 hover:bg-emerald-600 text-white rounded-xl text-[11px] font-bold font-mono transition shrink-0"
+                            >
+                              <Phone className="w-3.5 h-3.5" /> Appeler
+                            </a>
+                          </div>
+                          <p className="text-zinc-950 font-bold mt-1.5">{ord.delivery_contact_name}</p>
+                          <p className="text-zinc-600 mt-0.5">{ord.delivery_address}</p>
+                        </div>
+                      </div>
+
+                      {ord.payment_method === 'especes' && (
+                        <div className="p-3.5 bg-zinc-950 text-white rounded-2xl flex items-center justify-between gap-2 text-xs">
+                          <span className="flex items-center gap-2 font-semibold text-zinc-200">
+                            <KeyRound className="w-4 h-4 text-[#FF4D00] shrink-0" />
+                            Espèces à encaisser à la remise :
+                          </span>
+                          <strong className="font-mono text-base font-black text-[#FF4D00] tabular-nums">
+                            {formatFCFA(ord.delivery_fee_fcfa)}
+                          </strong>
+                        </div>
+                      )}
+
+                      {/* Controlled Lifecycle Transitions */}
+                      <div className="pt-3 border-t border-zinc-100 space-y-2.5">
+                        <div className="text-xs text-zinc-600 flex items-center justify-between">
+                          <span>Statut actuel :</span>
+                          <strong className="text-zinc-950 font-extrabold uppercase">
+                            {ORDER_STATUS_LABELS[ord.status]}
+                          </strong>
+                        </div>
+
+                        {ord.status === 'livreur_affecte' && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateOrderStatus(
+                                ord.id,
+                                'recuperation_effectuee',
+                                `Colis récupéré par ${activeCourier.full_name}`
+                              )
+                            }
+                            className="w-full min-h-[52px] py-3 px-4 bg-zinc-950 hover:bg-zinc-800 text-white font-extrabold rounded-2xl text-xs sm:text-sm transition flex items-center justify-center gap-2 active:scale-[0.98]"
+                          >
+                            <PackageCheck className="w-4 h-4 text-[#FF4D00]" />
+                            Étape 1 : Confirmer la Récupération du Colis
+                          </button>
+                        )}
+
+                        {ord.status === 'recuperation_effectuee' && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateOrderStatus(
+                                ord.id,
+                                'en_livraison',
+                                `En livraison vers ${ord.delivery_quartier}`
+                              )
+                            }
+                            className="w-full min-h-[52px] py-3 px-4 bg-[#FF4D00] hover:bg-orange-500 text-white font-extrabold rounded-2xl text-xs sm:text-sm transition flex items-center justify-center gap-2 shadow-lg shadow-orange-950/20 active:scale-[0.98]"
+                          >
+                            <Bike className="w-4 h-4" />
+                            Étape 2 : Passer « En Livraison »
+                          </button>
+                        )}
+
+                        {ord.status === 'en_livraison' && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenOtpModal(ord)}
+                            className="w-full min-h-[52px] py-3 px-4 bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold rounded-2xl text-xs sm:text-sm transition flex items-center justify-center gap-2 shadow-lg shadow-emerald-950/20 active:scale-[0.98]"
+                          >
+                            <KeyRound className="w-4 h-4" />
+                            Étape 3 : Clôturer avec Code OTP Client (4 chiffres)
+                          </button>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </motion.div>
+        )}
+
+        {/* TAB 3: EARNINGS & HISTORIQUE */}
+        {activeTab === 'earnings' && (
+          <motion.div
+            key="courier-earnings"
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -6 }}
+            transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+            className="space-y-5"
+          >
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div className="bg-zinc-950 border border-zinc-800 p-5 rounded-3xl shadow-xl">
+                <span className="text-xs text-zinc-400 block font-medium">Total Livraisons Effectuées</span>
+                <span className="text-3xl font-black font-mono tabular-nums text-white mt-1.5 block">
+                  {completedMissions.length}
+                </span>
+              </div>
+              <div className="bg-zinc-950 border border-zinc-800 p-5 rounded-3xl shadow-xl">
+                <span className="text-xs text-zinc-400 block font-medium">
+                  Revenus Cumulés ({Math.round(commissionRate * 100)}%)
+                </span>
+                <span className="text-3xl font-mono font-black tabular-nums text-[#FF4D00] mt-1.5 block">
+                  {formatFCFA(totalEarnedFCFA)}
+                </span>
+              </div>
+              <div className="bg-white text-zinc-950 border border-zinc-200 p-5 rounded-3xl shadow-xl">
+                <span className="text-xs text-zinc-500 block font-medium">Véhicule Contrôlé</span>
+                <span className="text-base font-extrabold text-zinc-950 mt-2 block uppercase">
+                  {activeCourier.vehicle_type} · <span className="font-mono">{activeCourier.vehicle_plate}</span>
+                </span>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between px-1">
+              <h3 className="text-sm font-extrabold uppercase tracking-wider text-white flex items-center gap-2">
+                <DollarSign className="w-4 h-4 text-[#FF4D00]" />
+                Historique des livraisons terminées ({completedMissions.length})
+              </h3>
+            </div>
+
+            {completedMissions.length === 0 ? (
+              <div className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl p-8 text-center shadow-xl">
+                <p className="text-xs font-medium text-zinc-500">
+                  Aucune livraison terminée enregistrée pour le moment.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {completedMissions.map((ord) => (
+                  <div
+                    key={ord.id}
+                    className="bg-white text-zinc-950 border border-zinc-200 rounded-2xl p-4 flex items-center justify-between gap-3 text-xs shadow-sm"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-mono font-black text-[#FF4D00]">{ord.tracking_number}</span>
+                      <p className="text-zinc-800 font-semibold mt-0.5 truncate">
+                        {ord.pickup_quartier} → {ord.delivery_quartier} ·{' '}
+                        <span className="text-zinc-500 uppercase font-normal">
+                          {ord.payment_method.replace('_', ' ')}
+                        </span>
+                      </p>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <span className="font-mono font-black text-sm text-emerald-700 tabular-nums">
+                        +{formatFCFA(Math.round(ord.delivery_fee_fcfa * commissionRate))}
+                      </span>
+                      <span className="text-[11px] font-mono tabular-nums text-zinc-500 block mt-0.5">
+                        {ord.delivered_at
+                          ? new Date(ord.delivered_at).toLocaleDateString('fr-FR')
+                          : 'Livrée'}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* UNIVERSAL 4-DIGIT CLIENT OTP MODAL */}
+      {otpModalOrder && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="otp-modal-title"
+          className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/80 backdrop-blur-xs"
+        >
+          <div className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl max-w-md w-full overflow-hidden shadow-2xl">
+            <div className="bg-zinc-950 text-white px-6 py-4 flex items-center justify-between">
+              <div id="otp-modal-title" className="flex items-center gap-2 font-extrabold text-sm">
+                <KeyRound className="w-5 h-5 text-[#FF4D00]" />
+                <span>Confirmation Finale par Code OTP</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOtpModalOrder(null)}
+                aria-label="Fermer la fenêtre OTP"
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-zinc-400 hover:text-white hover:bg-zinc-800 transition"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4">
+              <p className="text-xs sm:text-sm text-zinc-700 leading-relaxed">
+                Pour valider la remise définitive de la commande{' '}
+                <strong className="font-mono text-zinc-950">{otpModalOrder.tracking_number}</strong>
+                {otpModalOrder.payment_method === 'especes'
+                  ? ` et confirmer l’encaissement de ${formatFCFA(otpModalOrder.delivery_fee_fcfa)}`
+                  : ''}
+                , demandez au client/destinataire son <strong>code OTP à 4 chiffres</strong>.
+              </p>
+
+              <form onSubmit={handleConfirmOtpDelivery} className="space-y-4">
+                <div>
+                  <label htmlFor="courier-otp-input" className="text-xs font-bold text-zinc-800 block mb-1.5">
+                    Code OTP Client (4 chiffres)
+                  </label>
+                  <input
+                    id="courier-otp-input"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={4}
+                    required
+                    autoFocus
+                    value={otpInputCode}
+                    onChange={(e) => setOtpInputCode(e.target.value.replace(/\D/g, ''))}
+                    placeholder="4821"
+                    className="w-full min-h-[56px] px-4 py-3 bg-zinc-50 border border-zinc-300 rounded-2xl text-center font-mono text-3xl font-black tracking-[0.35em] text-[#FF4D00] placeholder:text-zinc-300 outline-hidden focus:bg-white focus:border-[#FF4D00] tabular-nums"
+                  />
+                </div>
+
+                {otpError && (
+                  <div className="p-3 rounded-2xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{otpError}</span>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setOtpModalOrder(null)}
+                    className="min-h-[44px] px-4 py-2 text-xs font-bold text-zinc-600 hover:text-zinc-950 rounded-xl hover:bg-zinc-100 transition"
+                  >
+                    Annuler
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={otpSubmitting || otpInputCode.length !== 4}
+                    className="min-h-[48px] px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-extrabold rounded-xl transition flex items-center gap-1.5 shadow-md"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    {otpSubmitting ? 'Validation...' : 'Confirmer la Livraison'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

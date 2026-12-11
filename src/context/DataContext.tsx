@@ -1,0 +1,1213 @@
+import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import {
+  ClientProfile,
+  CourierProfile,
+  SavedAddress,
+  Order,
+  OrderStatus,
+  PaymentRecord,
+  ExpenseRecord,
+  AppNotification,
+  AccountingSummary,
+  PaymentMethod,
+  DeliveryPricingRule,
+  AuditLogEntry,
+  UserProfile,
+} from '../types';
+import { calculateFinancialSummary } from '../lib/accounting';
+import { generateTrackingNumber, isValidStatusTransition } from '../lib/tracking';
+import { estimateBamakoDistanceAndDuration } from '../lib/zones';
+import { getSupabase, isServiceRoleKey, generateUuid } from '../lib/supabase';
+import type { AdminDashboardKPIs } from '../lib/adminStats';
+import { useAuth } from './AuthContext';
+
+export const DEFAULT_PRICING: DeliveryPricingRule = {
+  id: 'price-default-bko',
+  name: 'Grille Standard Bamako Logistics',
+  base_fee_fcfa: 1500,
+  river_crossing_fee_fcfa: 500,
+  extra_weight_per_kg_fcfa: 250,
+  peripherie_extra_fcfa: 1000,
+  is_active: true,
+};
+
+interface DataContextType {
+  clients: ClientProfile[];
+  profiles: UserProfile[];
+  couriers: CourierProfile[];
+  savedAddresses: SavedAddress[];
+  orders: Order[];
+  payments: PaymentRecord[];
+  expenses: ExpenseRecord[];
+  notifications: AppNotification[];
+  auditLogs: AuditLogEntry[];
+  pricingRule: DeliveryPricingRule;
+  financialSummary: AccountingSummary;
+  exactCounts: Partial<AdminDashboardKPIs> | null;
+  platformCapacity: { maxClients: number; maxCouriers: number };
+  unreadNotificationsCount: number;
+  supabaseError: string | null;
+  realtimeStatus: 'connected' | 'local' | 'error';
+
+  fetchPaginatedClients: (params?: {
+    search?: string;
+    page?: number;
+    limit?: number;
+  }) => Promise<{
+    success: boolean;
+    clients: ClientProfile[];
+    total: number;
+    page: number;
+    totalPages: number;
+    error?: string;
+  }>;
+  fetchPaginatedCouriers: (params?: {
+    search?: string;
+    status?: string;
+    page?: number;
+    limit?: number;
+  }) => Promise<{
+    success: boolean;
+    couriers: CourierProfile[];
+    total: number;
+    page: number;
+    totalPages: number;
+    error?: string;
+  }>;
+
+  // Client actions
+  addClient: (client: Omit<ClientProfile, 'id' | 'created_at'>) => Promise<ClientProfile>;
+  updateClient: (id: string, patch: Partial<ClientProfile>) => Promise<void>;
+  deleteClient: (id: string) => Promise<void>;
+  addSavedAddress: (address: Omit<SavedAddress, 'id' | 'created_at'>) => Promise<SavedAddress>;
+  deleteSavedAddress: (id: string) => Promise<void>;
+
+  // Courier actions
+  approveCourier: (courierId: string, commissionRatePercent?: number) => Promise<{ success: boolean; error?: string }>;
+  rejectCourier: (courierId: string, reason?: string) => Promise<{ success: boolean; error?: string }>;
+  suspendCourier: (courierId: string, reason?: string) => Promise<{ success: boolean; error?: string }>;
+  requestCourierInfo: (courierId: string, reason: string) => Promise<{ success: boolean; error?: string }>;
+  reactivateCourier: (courierId: string, commissionRatePercent?: number) => Promise<{ success: boolean; error?: string }>;
+  getCourierActivity: (courierId: string) => Promise<{
+    success: boolean;
+    orders?: any[];
+    activityLogs?: AuditLogEntry[];
+    error?: string;
+  }>;
+  getCourierDocumentUrl: (
+    courierId: string,
+    docType: 'id_document' | 'driver_license' | 'profile_photo'
+  ) => Promise<{ success: boolean; url?: string; error?: string }>;
+  setCourierOnline: (courierId: string, isOnline: boolean) => Promise<void>;
+  updateCourierLocation: (lat: number, lng: number) => Promise<boolean>;
+
+  // Order actions
+  createOrder: (orderData: {
+    client_id?: string;
+    user_id?: string;
+    client_name: string;
+    client_phone: string;
+    pickup_commune: string;
+    pickup_quartier: string;
+    pickup_address: string;
+    pickup_contact_name: string;
+    pickup_contact_phone: string;
+    pickup_lat?: number;
+    pickup_lng?: number;
+    delivery_commune: string;
+    delivery_quartier: string;
+    delivery_address: string;
+    delivery_contact_name: string;
+    delivery_contact_phone: string;
+    delivery_lat?: number;
+    delivery_lng?: number;
+    estimated_distance_km?: number;
+    estimated_duration_min?: number;
+    parcel_description: string;
+    parcel_weight_kg?: number;
+    parcel_value_fcfa?: number;
+    delivery_fee_fcfa: number;
+    cod_amount_fcfa?: number;
+    payment_method: PaymentMethod;
+    payment_provider?: 'cash' | 'direct';
+    courier_id?: string;
+  }) => Promise<Order>;
+
+  updateOrderStatus: (orderId: string, newStatus: OrderStatus, note?: string) => Promise<boolean>;
+  assignCourier: (orderId: string, courierId: string) => Promise<void>;
+  acceptMission: (orderId: string, courierId: string) => Promise<{ success: boolean; message: string }>;
+  confirmDeliveryOtp: (orderId: string, courierId: string, otpCode: string) => Promise<{ success: boolean; message: string }>;
+  confirmDeliveryCod: (orderId: string, courierId: string, confirmationCode: string) => Promise<{ success: boolean; message: string }>;
+  reconcileCashPayment: (paymentId: string, notes?: string) => Promise<void>;
+
+  // Payment actions
+  recordPayment: (payment: Omit<PaymentRecord, 'id' | 'created_at'>) => Promise<void>;
+  validatePaymentStatus: (paymentId: string, status: 'paye' | 'echoue' | 'rembourse', transactionRef?: string, notes?: string) => Promise<void>;
+
+  // Pricing & expenses
+  updatePricingRule: (patch: Partial<DeliveryPricingRule>) => void;
+  addExpense: (expense: Omit<ExpenseRecord, 'id' | 'created_at'>) => Promise<void>;
+
+  // Notifications & Audit
+  markNotificationAsRead: (id: string) => void;
+  markAllNotificationsAsRead: () => void;
+  addAuditLog: (entry: Omit<AuditLogEntry, 'id' | 'created_at'>) => void;
+
+  // Sync
+  isSupabaseLive: boolean;
+  refreshFromSupabase: () => Promise<void>;
+}
+
+const DataContext = createContext<DataContextType | undefined>(undefined);
+
+function broadcastRealtimeEvent(type: string, payload?: unknown) {
+  if (typeof BroadcastChannel !== 'undefined') {
+    try {
+      const ch = new BroadcastChannel('bko-realtime-bus');
+      ch.postMessage({ type, payload, ts: Date.now() });
+      ch.close();
+    } catch {
+      // ignore if unsupported
+    }
+  }
+}
+
+function mapPaymentRow(p: any): PaymentRecord {
+  return {
+    ...p,
+    amount_fcfa: Number(p.amount_fcfa ?? p.amount ?? 0),
+    method: p.method || 'especes',
+    provider: p.provider || 'cash',
+    order_tracking: p.order_tracking || '',
+  };
+}
+
+function mapExpenseRow(e: any): ExpenseRecord {
+  return {
+    ...e,
+    title: e.title || e.description || e.category || 'Dépense',
+    amount_fcfa: Number(e.amount_fcfa ?? e.amount ?? 0),
+    date: e.date || (e.incurred_at ? String(e.incurred_at).slice(0, 10) : String(e.created_at || '').slice(0, 10)),
+    recorded_by: String(e.recorded_by || 'Admin'),
+  };
+}
+
+function mapNotificationRow(n: any): AppNotification {
+  return {
+    ...n,
+    type: n.type || n.notification_type || 'statut_change',
+    message: n.message ?? n.body ?? '',
+    read: typeof n.read === 'boolean' ? n.read : Boolean(n.read_at),
+  };
+}
+
+export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { currentUser, isAuthenticated, userCourierProfile, setUserCourierProfile, getAuthToken } = useAuth();
+
+  const [clients, setClients] = useState<ClientProfile[]>([]);
+  const [profiles, setProfiles] = useState<UserProfile[]>([]);
+  const [couriers, setCouriers] = useState<CourierProfile[]>([]);
+  const [savedAddresses, setSavedAddresses] = useState<SavedAddress[]>([]);
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [payments, setPayments] = useState<PaymentRecord[]>([]);
+  const [expenses, setExpenses] = useState<ExpenseRecord[]>([]);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [pricingRule, setPricingRule] = useState<DeliveryPricingRule>(DEFAULT_PRICING);
+  const [exactCounts, setExactCounts] = useState<Partial<AdminDashboardKPIs> | null>(null);
+  const [platformCapacity, setPlatformCapacity] = useState<{ maxClients: number; maxCouriers: number }>({
+    maxClients: 100000,
+    maxCouriers: 100000,
+  });
+
+  const [isSupabaseLive, setIsSupabaseLive] = useState(false);
+  const [supabaseError, setSupabaseError] = useState<string | null>(null);
+  const [realtimeStatus, setRealtimeStatus] = useState<'connected' | 'local' | 'error'>('local');
+
+  // Purge all sensitive state immediately when unauthenticated
+  useEffect(() => {
+    if (!isAuthenticated || !currentUser) {
+      setClients([]);
+      setProfiles([]);
+      setCouriers([]);
+      setSavedAddresses([]);
+      setOrders([]);
+      setPayments([]);
+      setExpenses([]);
+      setNotifications([]);
+      setAuditLogs([]);
+      setExactCounts(null);
+      setIsSupabaseLive(false);
+      setSupabaseError(null);
+      setRealtimeStatus('local');
+    }
+  }, [isAuthenticated, currentUser]);
+
+  // Keep userCourierProfile synchronized with couriers list
+  useEffect(() => {
+    if (userCourierProfile && couriers.length > 0) {
+      const updated = couriers.find(
+        (c) => c.id === userCourierProfile.id || c.user_id === userCourierProfile.user_id
+      );
+      if (
+        updated &&
+        (updated.status !== userCourierProfile.status ||
+          updated.is_online !== userCourierProfile.is_online ||
+          updated.total_deliveries !== userCourierProfile.total_deliveries)
+      ) {
+        setUserCourierProfile(updated);
+      }
+    }
+  }, [couriers, userCourierProfile, setUserCourierProfile]);
+
+  // Authenticated, role-cloisonné data bootstrap from server (/api/data/bootstrap)
+  const refreshFromSupabase = useCallback(async () => {
+    const envAnon = typeof import.meta !== 'undefined' ? String(import.meta.env?.VITE_SUPABASE_ANON_KEY || '') : '';
+    const envPub = typeof import.meta !== 'undefined' ? String(import.meta.env?.VITE_SUPABASE_PUBLISHABLE_KEY || '') : '';
+
+    if (isServiceRoleKey(envAnon) || isServiceRoleKey(envPub)) {
+      setIsSupabaseLive(false);
+      setSupabaseError('Configuration invalide.');
+      setRealtimeStatus('error');
+      return;
+    }
+
+    if (!currentUser) {
+      return;
+    }
+
+    const token = await getAuthToken();
+    if (!token) {
+      return;
+    }
+
+    try {
+      const res = await fetch('/api/data/bootstrap', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      if (res.status === 401 || res.status === 403) {
+        setClients([]);
+        setCouriers([]);
+        setOrders([]);
+        setPayments([]);
+        setExpenses([]);
+        setNotifications([]);
+        setAuditLogs([]);
+        setIsSupabaseLive(false);
+        return;
+      }
+
+      if (!res.ok) {
+        setSupabaseError('Service temporairement indisponible.');
+        setRealtimeStatus('error');
+        return;
+      }
+
+      const data = await res.json();
+      if (data?.source === 'supabase') {
+        setClients(Array.isArray(data.clients) ? (data.clients as ClientProfile[]) : []);
+        setProfiles(Array.isArray(data.profiles) ? (data.profiles as UserProfile[]) : []);
+        setCouriers(Array.isArray(data.couriers) ? (data.couriers as CourierProfile[]) : []);
+        if (Array.isArray(data.savedAddresses)) {
+          setSavedAddresses(data.savedAddresses as SavedAddress[]);
+        }
+        setOrders(
+          Array.isArray(data.orders)
+            ? (data.orders as any[]).map((o) => ({
+                ...o,
+                status_history: Array.isArray(o.status_history) ? o.status_history : [],
+              }))
+            : []
+        );
+        setPayments(Array.isArray(data.payments) ? (data.payments as any[]).map(mapPaymentRow) : []);
+        setExpenses(Array.isArray(data.expenses) ? (data.expenses as any[]).map(mapExpenseRow) : []);
+        setNotifications(Array.isArray(data.notifications) ? (data.notifications as any[]).map(mapNotificationRow) : []);
+        setAuditLogs(Array.isArray(data.auditLogs) ? (data.auditLogs as AuditLogEntry[]) : []);
+        if (data.pricingRule) {
+          setPricingRule((prev) => ({ ...prev, ...data.pricingRule }));
+        }
+        if (data.exactCounts && typeof data.exactCounts === 'object') {
+          setExactCounts(data.exactCounts as Partial<AdminDashboardKPIs>);
+        }
+        if (data.capacity && typeof data.capacity === 'object') {
+          setPlatformCapacity({
+            maxClients: Number(data.capacity.maxClients) || 100000,
+            maxCouriers: Number(data.capacity.maxCouriers) || 100000,
+          });
+        }
+        setIsSupabaseLive(true);
+        setSupabaseError(null);
+      } else {
+        setIsSupabaseLive(false);
+        setSupabaseError(null);
+        setRealtimeStatus('local');
+      }
+    } catch {
+      setIsSupabaseLive(false);
+      setRealtimeStatus('error');
+    }
+  }, [currentUser, getAuthToken]);
+
+  // Initial load + Realtime subscriptions + Cross-tab BroadcastChannel sync
+  useEffect(() => {
+    if (!currentUser) return;
+
+    refreshFromSupabase();
+
+    const handleAuthSync = (e: Event) => {
+      const custom = e as CustomEvent<{ type: string; payload: any }>;
+      if (!['admin', 'gestionnaire'].includes(currentUser.role)) return;
+      if (custom.detail?.type === 'client_created' && custom.detail.payload) {
+        const cli = custom.detail.payload as ClientProfile;
+        setClients((prev) => (prev.some((c) => c.id === cli.id || c.email === cli.email) ? prev : [cli, ...prev]));
+      } else if (custom.detail?.type === 'courier_created' && custom.detail.payload) {
+        const cour = custom.detail.payload as CourierProfile;
+        setCouriers((prev) => (prev.some((c) => c.id === cour.id) ? prev : [cour, ...prev]));
+      }
+    };
+
+    window.addEventListener('bko-auth-sync', handleAuthSync);
+
+    let bc: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        bc = new BroadcastChannel('bko-realtime-bus');
+        bc.onmessage = () => {
+          refreshFromSupabase();
+        };
+      } catch {
+        bc = null;
+      }
+    }
+
+    const supabase = getSupabase();
+    let channel: ReturnType<NonNullable<typeof supabase>['channel']> | null = null;
+
+    if (supabase && isSupabaseLive) {
+      channel = supabase
+        .channel('bko-realtime-sync')
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, () => {
+          refreshFromSupabase();
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'couriers' }, () => {
+          refreshFromSupabase();
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'notifications' }, () => {
+          refreshFromSupabase();
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'payments' }, () => {
+          refreshFromSupabase();
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'order_status_history' }, () => {
+          refreshFromSupabase();
+        })
+        .subscribe((status) => {
+          if (status === 'SUBSCRIBED') setRealtimeStatus('connected');
+          else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') setRealtimeStatus('error');
+        });
+    }
+
+    return () => {
+      window.removeEventListener('bko-auth-sync', handleAuthSync);
+      bc?.close();
+      if (channel && supabase) {
+        supabase.removeChannel(channel);
+      }
+    };
+  }, [currentUser, isSupabaseLive, refreshFromSupabase]);
+
+  const financialSummary = calculateFinancialSummary(orders, payments, expenses);
+  const unreadNotificationsCount = notifications.filter(
+    (n) => !n.read && (!n.user_id || !currentUser || n.user_id === currentUser.id || currentUser.role === 'admin')
+  ).length;
+
+  const addAuditLog = (entry: Omit<AuditLogEntry, 'id' | 'created_at'>) => {
+    if (!currentUser) return;
+    const newLog: AuditLogEntry = {
+      ...entry,
+      id: generateUuid(),
+      created_at: new Date().toISOString(),
+    };
+    if (['admin', 'gestionnaire', 'comptable'].includes(currentUser.role)) {
+      setAuditLogs((prev) => [newLog, ...prev]);
+    }
+  };
+
+  const addNotification = (notif: Omit<AppNotification, 'id' | 'created_at' | 'read'>) => {
+    if (!currentUser) return;
+    const newNotif: AppNotification = {
+      ...notif,
+      id: generateUuid(),
+      read: false,
+      created_at: new Date().toISOString(),
+    };
+    setNotifications((prev) => [newNotif, ...prev]);
+  };
+
+  // Client directory actions (admin/staff only)
+  const addClient = async (clientData: Omit<ClientProfile, 'id' | 'created_at'>): Promise<ClientProfile> => {
+    if (!currentUser || !['admin', 'gestionnaire'].includes(currentUser.role)) {
+      throw new Error('Action réservée aux administrateurs.');
+    }
+    const newClient: ClientProfile = {
+      ...clientData,
+      id: generateUuid(),
+      total_orders_count: 0,
+      total_spent_fcfa: 0,
+      created_at: new Date().toISOString(),
+    };
+
+    setClients((prev) => [newClient, ...prev]);
+    broadcastRealtimeEvent('client_added', newClient);
+
+    const supabase = getSupabase();
+    if (supabase) {
+      await supabase.from('clients').insert([newClient]);
+    }
+    return newClient;
+  };
+
+  const updateClient = async (id: string, patch: Partial<ClientProfile>) => {
+    if (!currentUser || !['admin', 'gestionnaire'].includes(currentUser.role)) return;
+    setClients((prev) =>
+      prev.map((c) => (c.id === id ? { ...c, ...patch, updated_at: new Date().toISOString() } : c))
+    );
+    const supabase = getSupabase();
+    if (supabase) {
+      await supabase.from('clients').update(patch).eq('id', id);
+    }
+  };
+
+  const deleteClient = async (id: string) => {
+    if (!currentUser || currentUser.role !== 'admin') return;
+    const token = await getAuthToken();
+    if (!token) return;
+
+    const res = await fetch('/api/admin/db/row', {
+      method: 'DELETE',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ table: 'clients', id, confirmDelete: true }),
+    });
+
+    if (res.ok) {
+      setClients((prev) => prev.filter((c) => c.id !== id));
+    }
+  };
+
+  const addSavedAddress = async (addressData: Omit<SavedAddress, 'id' | 'created_at'>): Promise<SavedAddress> => {
+    const newAddr: SavedAddress = {
+      ...addressData,
+      id: generateUuid(),
+      created_at: new Date().toISOString(),
+    };
+    setSavedAddresses((prev) => [newAddr, ...prev]);
+    const supabase = getSupabase();
+    if (supabase && currentUser) {
+      const { error } = await supabase.from('addresses').insert([{ ...newAddr, user_id: currentUser.id }]);
+      if (error && (error.code === 'PGRST204' || String(error.message || '').includes('column'))) {
+        const { lat: _lat, lng: _lng, ...coreAddr } = newAddr;
+        await supabase.from('addresses').insert([{ ...coreAddr, user_id: currentUser.id }]);
+      }
+    }
+    return newAddr;
+  };
+
+  const deleteSavedAddress = async (id: string) => {
+    setSavedAddresses((prev) => prev.filter((a) => a.id !== id));
+    const supabase = getSupabase();
+    if (supabase && currentUser) {
+      await supabase.from('addresses').delete().eq('id', id).eq('user_id', currentUser.id);
+    }
+  };
+
+  // Courier admin approval actions (strict server verification via Bearer token)
+  const updateCourierModeration = async (
+    courierId: string,
+    status: 'approuve' | 'rejete' | 'suspendu' | 'info_requise',
+    reason?: string,
+    commissionRatePercent?: number
+  ): Promise<{ success: boolean; error?: string }> => {
+    if (!currentUser || !['admin', 'gestionnaire'].includes(currentUser.role)) {
+      return { success: false, error: 'Action réservée à l’administrateur.' };
+    }
+    const token = await getAuthToken();
+    if (!token) {
+      return { success: false, error: 'Session expirée. Veuillez vous reconnecter.' };
+    }
+
+    try {
+      const res = await fetch('/api/auth/courier-status', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ courierId, status, reason, commissionRatePercent }),
+      });
+
+      const resData = await res.json();
+      if (!res.ok || !resData.success) {
+        return { success: false, error: resData.error || 'Action refusée par le serveur.' };
+      }
+
+      const updatedCourier = resData.courier as CourierProfile;
+      setCouriers((prev) => prev.map((c) => (c.id === courierId ? { ...c, ...updatedCourier } : c)));
+      broadcastRealtimeEvent(`courier_${status}`, { courierId });
+      await refreshFromSupabase();
+      return { success: true };
+    } catch {
+      return { success: false, error: 'Erreur réseau lors de la modération du livreur.' };
+    }
+  };
+
+  const approveCourier = (courierId: string, commissionRatePercent?: number) =>
+    updateCourierModeration(courierId, 'approuve', undefined, commissionRatePercent);
+  const rejectCourier = (courierId: string, reason = 'Dossier incomplet ou non conforme') =>
+    updateCourierModeration(courierId, 'rejete', reason);
+  const suspendCourier = (courierId: string, reason = 'Compte temporairement suspendu par la direction') =>
+    updateCourierModeration(courierId, 'suspendu', reason);
+  const requestCourierInfo = (courierId: string, reason: string) =>
+    updateCourierModeration(courierId, 'info_requise', reason);
+  const reactivateCourier = (courierId: string, commissionRatePercent?: number) =>
+    updateCourierModeration(courierId, 'approuve', undefined, commissionRatePercent);
+
+  const getCourierActivity = async (
+    courierId: string
+  ): Promise<{ success: boolean; orders?: any[]; activityLogs?: AuditLogEntry[]; error?: string }> => {
+    if (!currentUser || !['admin', 'gestionnaire'].includes(currentUser.role)) {
+      return { success: false, error: 'Action réservée à l’administrateur.' };
+    }
+    const token = await getAuthToken();
+    if (!token) {
+      return { success: false, error: 'Session expirée.' };
+    }
+    try {
+      const res = await fetch('/api/admin/courier-activity', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ courierId }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        return { success: false, error: data.error || 'Historique indisponible.' };
+      }
+      return {
+        success: true,
+        orders: Array.isArray(data.orders) ? data.orders : [],
+        activityLogs: Array.isArray(data.activityLogs) ? data.activityLogs : [],
+      };
+    } catch {
+      return { success: false, error: 'Erreur réseau lors du chargement de l’historique.' };
+    }
+  };
+
+  const getCourierDocumentUrl = async (
+    courierId: string,
+    docType: 'id_document' | 'driver_license' | 'profile_photo'
+  ): Promise<{ success: boolean; url?: string; error?: string }> => {
+    if (!currentUser || !['admin', 'gestionnaire'].includes(currentUser.role)) {
+      return { success: false, error: 'Action réservée à l’administrateur.' };
+    }
+    const token = await getAuthToken();
+    if (!token) {
+      return { success: false, error: 'Session expirée.' };
+    }
+    try {
+      const res = await fetch('/api/admin/courier-document-url', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ courierId, docType }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        return { success: false, error: data.error || 'Document indisponible.' };
+      }
+      return { success: true, url: data.url };
+    } catch {
+      return { success: false, error: 'Erreur lors du chargement du document.' };
+    }
+  };
+
+  const setCourierOnline = async (courierId: string, isOnline: boolean) => {
+    const token = await getAuthToken();
+    if (!token) return;
+
+    const now = new Date().toISOString();
+    setCouriers((prev) =>
+      prev.map((c) => (c.id === courierId ? { ...c, is_online: isOnline, last_seen_at: now } : c))
+    );
+
+    await fetch('/api/courier/presence', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ isOnline }),
+    }).catch(() => {});
+    broadcastRealtimeEvent('courier_presence', { courierId, isOnline });
+  };
+
+  const updateCourierLocation = async (lat: number, lng: number): Promise<boolean> => {
+    const token = await getAuthToken();
+    if (!token || !currentUser || currentUser.role !== 'livreur') return false;
+    const now = new Date().toISOString();
+
+    setCouriers((prev) =>
+      prev.map((c) =>
+        c.user_id === currentUser.id || (userCourierProfile?.id && c.id === userCourierProfile.id)
+          ? { ...c, current_lat: lat, current_lng: lng, last_location_at: now }
+          : c
+      )
+    );
+    if (userCourierProfile) {
+      setUserCourierProfile({
+        ...userCourierProfile,
+        current_lat: lat,
+        current_lng: lng,
+        last_location_at: now,
+      });
+    }
+
+    try {
+      const res = await fetch('/api/courier/location', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ lat, lng }),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  };
+
+  // Order creation (authoritative server calculation + persistence)
+  const createOrder = async (orderData: {
+    client_id?: string;
+    user_id?: string;
+    client_name: string;
+    client_phone: string;
+    pickup_commune: string;
+    pickup_quartier: string;
+    pickup_address: string;
+    pickup_contact_name: string;
+    pickup_contact_phone: string;
+    pickup_lat?: number;
+    pickup_lng?: number;
+    delivery_commune: string;
+    delivery_quartier: string;
+    delivery_address: string;
+    delivery_contact_name: string;
+    delivery_contact_phone: string;
+    delivery_lat?: number;
+    delivery_lng?: number;
+    estimated_distance_km?: number;
+    estimated_duration_min?: number;
+    parcel_description: string;
+    parcel_weight_kg?: number;
+    parcel_value_fcfa?: number;
+    delivery_fee_fcfa: number;
+    cod_amount_fcfa?: number;
+    payment_method: PaymentMethod;
+    payment_provider?: 'cash' | 'direct';
+    courier_id?: string;
+  }): Promise<Order> => {
+    const token = await getAuthToken();
+    if (!token || !currentUser) {
+      throw new Error('Authentification requise pour créer une commande.');
+    }
+
+    const trackingNumber = generateTrackingNumber(orders.length + 1001);
+    const now = new Date().toISOString();
+    const dist = estimateBamakoDistanceAndDuration(orderData.pickup_commune, orderData.delivery_commune);
+
+    const apiRes = await fetch('/api/orders/create', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        ...orderData,
+        tracking_number: trackingNumber,
+        user_id: currentUser.id,
+      }),
+    });
+
+    const apiData = await apiRes.json();
+    if (!apiRes.ok || !apiData.success || !apiData.order) {
+      throw new Error(apiData.error || 'Échec de création de la commande.');
+    }
+
+    const newOrder: Order = {
+      ...apiData.order,
+      status_history: Array.isArray(apiData.order.status_history) ? apiData.order.status_history : [],
+    };
+
+    setOrders((prev) => [newOrder, ...prev]);
+
+    const newPayment: PaymentRecord = {
+      id: generateUuid(),
+      order_id: newOrder.id,
+      order_tracking: newOrder.tracking_number,
+      client_name: newOrder.client_name,
+      amount_fcfa: newOrder.delivery_fee_fcfa,
+      method: newOrder.payment_method,
+      provider: newOrder.payment_provider || (newOrder.payment_method === 'especes' ? 'cash' : 'direct'),
+      status: 'en_attente',
+      webhook_verified: false,
+      created_at: now,
+      notes: `Facturation livraison ${newOrder.tracking_number} (${newOrder.delivery_fee_fcfa} FCFA)`,
+    };
+    setPayments((prev) => [newPayment, ...prev]);
+
+    addNotification({
+      type: 'nouvelle_commande',
+      title: `Nouvelle commande ${newOrder.tracking_number}`,
+      message: `${newOrder.pickup_quartier} → ${newOrder.delivery_quartier} (${newOrder.delivery_fee_fcfa} FCFA, ~${dist.distanceKm} km)`,
+      order_id: newOrder.id,
+      user_id: newOrder.user_id,
+    });
+
+    broadcastRealtimeEvent('order_created', { orderId: newOrder.id });
+    return newOrder;
+  };
+
+  const updateOrderStatus = async (orderId: string, newStatus: OrderStatus, note?: string): Promise<boolean> => {
+    const targetOrder = orders.find((o) => o.id === orderId);
+    if (!targetOrder) return false;
+    if (!isValidStatusTransition(targetOrder.status, newStatus)) {
+      return false;
+    }
+
+    const token = await getAuthToken();
+    if (!token) return false;
+
+    try {
+      const apiRes = await fetch('/api/orders/update-status', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ orderId, newStatus, note }),
+      });
+
+      const resData = await apiRes.json();
+      if (!apiRes.ok || !resData.success) {
+        return false;
+      }
+
+      const updatedOrder = resData.order as Order;
+      setOrders((prev) =>
+        prev.map((o) =>
+          o.id === orderId
+            ? {
+                ...o,
+                ...updatedOrder,
+                status_history: Array.isArray(updatedOrder?.status_history)
+                  ? updatedOrder.status_history
+                  : o.status_history,
+              }
+            : o
+        )
+      );
+      broadcastRealtimeEvent('order_status_updated', { orderId, newStatus });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const assignCourier = async (orderId: string, courierId: string) => {
+    if (!currentUser || !['admin', 'gestionnaire'].includes(currentUser.role)) return;
+    const token = await getAuthToken();
+    if (!token) return;
+
+    const res = await fetch('/api/orders/assign-courier', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ orderId, courierId }),
+    });
+
+    if (res.ok) {
+      await refreshFromSupabase();
+      broadcastRealtimeEvent('courier_assigned', { orderId, courierId });
+    }
+  };
+
+  // Atomic server-verified mission acceptance
+  const acceptMission = async (orderId: string, courierId: string): Promise<{ success: boolean; message: string }> => {
+    const token = await getAuthToken();
+    if (!token) {
+      return { success: false, message: 'Authentification requise.' };
+    }
+
+    const courier = couriers.find((c) => c.id === courierId) || userCourierProfile;
+    if (!courier || courier.status !== 'approuve') {
+      return {
+        success: false,
+        message: 'Seul un livreur approuvé par la direction peut accepter des courses.',
+      };
+    }
+
+    try {
+      const response = await fetch('/api/orders/accept-mission', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ orderId, courierId: courier.id }),
+      });
+
+      const resData = await response.json();
+      if (!response.ok || !resData.success) {
+        await refreshFromSupabase();
+        return {
+          success: false,
+          message: resData.message || 'Impossible d’accepter cette mission (déjà attribuée).',
+        };
+      }
+
+      if (resData.order) {
+        setOrders((prev) =>
+          prev.map((o) =>
+            o.id === orderId
+              ? {
+                  ...o,
+                  ...resData.order,
+                  status_history: Array.isArray(resData.order.status_history)
+                    ? resData.order.status_history
+                    : o.status_history,
+                }
+              : o
+          )
+        );
+      } else {
+        await refreshFromSupabase();
+      }
+
+      broadcastRealtimeEvent('mission_accepted', { orderId, courierId: courier.id });
+      return { success: true, message: 'Mission acceptée avec succès et verrouillée à votre compte !' };
+    } catch {
+      return { success: false, message: 'Erreur réseau lors de la prise en charge.' };
+    }
+  };
+
+  // Final delivery confirmation validated solely on server/DB against secret client OTP
+  const confirmDeliveryOtp = async (
+    orderId: string,
+    courierId: string,
+    otpCode: string
+  ): Promise<{ success: boolean; message: string }> => {
+    const token = await getAuthToken();
+    if (!token) {
+      return { success: false, message: 'Authentification requise.' };
+    }
+
+    const cleanedInput = otpCode.trim();
+    if (!/^\d{4}$/.test(cleanedInput)) {
+      return {
+        success: false,
+        message: 'Le code OTP client doit contenir exactement 4 chiffres.',
+      };
+    }
+
+    try {
+      const response = await fetch('/api/orders/confirm-delivery-otp', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          orderId,
+          courierId,
+          otpCode: cleanedInput,
+        }),
+      });
+
+      const resData = await response.json();
+      if (!response.ok || !resData.success) {
+        return {
+          success: false,
+          message: resData.message || 'Code OTP invalide.',
+        };
+      }
+
+      const earnings = Number(resData.courierEarningsFcfa || 0);
+      await refreshFromSupabase();
+      broadcastRealtimeEvent('order_delivered', { orderId, courierId });
+
+      return {
+        success: true,
+        message: `Livraison confirmée avec succès ! +${earnings} FCFA crédités.`,
+      };
+    } catch {
+      return { success: false, message: 'Erreur réseau lors de la validation OTP.' };
+    }
+  };
+
+  const confirmDeliveryCod = confirmDeliveryOtp;
+
+  const reconcileCashPayment = async (paymentId: string, notes?: string) => {
+    if (!currentUser || !['admin', 'comptable'].includes(currentUser.role)) return;
+    const token = await getAuthToken();
+    if (!token) return;
+
+    const res = await fetch('/api/payments/reconcile-cash', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ paymentId, notes }),
+    });
+
+    if (res.ok) {
+      const now = new Date().toISOString();
+      setPayments((prev) =>
+        prev.map((p) =>
+          p.id === paymentId ? { ...p, reconciled_by_admin: true, reconciled_at: now, notes: notes || p.notes } : p
+        )
+      );
+    }
+  };
+
+  const recordPayment = async (paymentData: Omit<PaymentRecord, 'id' | 'created_at'>) => {
+    if (!currentUser || !['admin', 'comptable'].includes(currentUser.role)) return;
+    const newPayment: PaymentRecord = {
+      ...paymentData,
+      id: generateUuid(),
+      created_at: new Date().toISOString(),
+    };
+    setPayments((prev) => [newPayment, ...prev]);
+  };
+
+  const validatePaymentStatus = async (
+    paymentId: string,
+    status: 'paye' | 'echoue' | 'rembourse',
+    transactionRef?: string,
+    notes?: string
+  ) => {
+    if (!currentUser || !['admin', 'comptable'].includes(currentUser.role)) return;
+    const token = await getAuthToken();
+    if (!token) return;
+
+    const res = await fetch('/api/payments/validate-status', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ paymentId, status, transactionRef, notes }),
+    });
+
+    if (res.ok) {
+      await refreshFromSupabase();
+    }
+  };
+
+  const updatePricingRule = async (patch: Partial<DeliveryPricingRule>) => {
+    if (!currentUser || currentUser.role !== 'admin') return;
+    const nextRule = { ...pricingRule, ...patch };
+    setPricingRule(nextRule);
+
+    const token = await getAuthToken();
+    if (token) {
+      await fetch('/api/admin/pricing', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(nextRule),
+      }).catch(() => {});
+    }
+  };
+
+  const addExpense = async (expenseData: Omit<ExpenseRecord, 'id' | 'created_at'>) => {
+    if (!currentUser || !['admin', 'comptable'].includes(currentUser.role)) return;
+    const token = await getAuthToken();
+    if (!token) return;
+
+    const res = await fetch('/api/admin/expenses', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(expenseData),
+    });
+
+    if (res.ok) {
+      const data = await res.json();
+      if (data.expense) {
+        setExpenses((prev) => [mapExpenseRow(data.expense), ...prev]);
+      }
+    }
+  };
+
+  const markNotificationAsRead = (id: string) => {
+    setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
+  };
+
+  const markAllNotificationsAsRead = () => {
+    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+  };
+
+  const fetchPaginatedClients = useCallback(
+    async (params?: { search?: string; page?: number; limit?: number }) => {
+      const token = await getAuthToken();
+      if (!token) {
+        return { success: false, clients: [], total: 0, page: 1, totalPages: 1, error: 'Non authentifié' };
+      }
+      const q = new URLSearchParams();
+      if (params?.search) q.set('search', params.search);
+      q.set('page', String(params?.page || 1));
+      q.set('limit', String(params?.limit || 25));
+
+      const res = await fetch(`/api/admin/clients?${q.toString()}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        return {
+          success: false,
+          clients: [],
+          total: 0,
+          page: 1,
+          totalPages: 1,
+          error: data?.error || 'Erreur chargement clients',
+        };
+      }
+      return {
+        success: true,
+        clients: Array.isArray(data.clients) ? (data.clients as ClientProfile[]) : [],
+        total: Number(data.total || 0),
+        page: Number(data.page || 1),
+        totalPages: Number(data.totalPages || 1),
+      };
+    },
+    [getAuthToken]
+  );
+
+  const fetchPaginatedCouriers = useCallback(
+    async (params?: { search?: string; status?: string; page?: number; limit?: number }) => {
+      const token = await getAuthToken();
+      if (!token) {
+        return { success: false, couriers: [], total: 0, page: 1, totalPages: 1, error: 'Non authentifié' };
+      }
+      const q = new URLSearchParams();
+      if (params?.search) q.set('search', params.search);
+      if (params?.status) q.set('status', params.status);
+      q.set('page', String(params?.page || 1));
+      q.set('limit', String(params?.limit || 25));
+
+      const res = await fetch(`/api/admin/couriers?${q.toString()}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        return {
+          success: false,
+          couriers: [],
+          total: 0,
+          page: 1,
+          totalPages: 1,
+          error: data?.error || 'Erreur chargement livreurs',
+        };
+      }
+      return {
+        success: true,
+        couriers: Array.isArray(data.couriers) ? (data.couriers as CourierProfile[]) : [],
+        total: Number(data.total || 0),
+        page: Number(data.page || 1),
+        totalPages: Number(data.totalPages || 1),
+      };
+    },
+    [getAuthToken]
+  );
+
+  return (
+    <DataContext.Provider
+      value={{
+        clients,
+        profiles,
+        couriers,
+        savedAddresses,
+        orders,
+        payments,
+        expenses,
+        notifications,
+        auditLogs,
+        pricingRule,
+        financialSummary,
+        exactCounts,
+        platformCapacity,
+        unreadNotificationsCount,
+        supabaseError,
+        realtimeStatus,
+        fetchPaginatedClients,
+        fetchPaginatedCouriers,
+        addClient,
+        updateClient,
+        deleteClient,
+        addSavedAddress,
+        deleteSavedAddress,
+        approveCourier,
+        rejectCourier,
+        suspendCourier,
+        requestCourierInfo,
+        reactivateCourier,
+        getCourierActivity,
+        getCourierDocumentUrl,
+        setCourierOnline,
+        updateCourierLocation,
+        createOrder,
+        updateOrderStatus,
+        assignCourier,
+        acceptMission,
+        confirmDeliveryOtp,
+        confirmDeliveryCod,
+        reconcileCashPayment,
+        recordPayment,
+        validatePaymentStatus,
+        updatePricingRule,
+        addExpense,
+        markNotificationAsRead,
+        markAllNotificationsAsRead,
+        addAuditLog,
+        isSupabaseLive,
+        refreshFromSupabase,
+      }}
+    >
+      {children}
+    </DataContext.Provider>
+  );
+};
+
+export const useData = () => {
+  const context = useContext(DataContext);
+  if (!context) {
+    throw new Error('useData must be used within a DataProvider');
+  }
+  return context;
+};

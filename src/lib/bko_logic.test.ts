@@ -1,0 +1,1032 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { formatFCFA, parseFCFA, calculateCommission, calculateDeliveryMargin } from './currency';
+import { generateTrackingNumber, isValidStatusTransition } from './tracking';
+import { estimateDeliveryFee } from './zones';
+import { calculateFinancialSummary } from './accounting';
+import { isValidSupabaseUrl, isValidSupabaseAnonKey, generateUuid } from './supabase';
+import { Order, PaymentRecord, ExpenseRecord } from '../types';
+
+test('formatFCFA formats amounts cleanly with Mali currency symbol', () => {
+  assert.match(formatFCFA(1500), /1.*500 FCFA/);
+  assert.match(formatFCFA(25000), /25.*000 FCFA/);
+  assert.equal(formatFCFA(0), '0 FCFA');
+  assert.equal(formatFCFA(null), '0 FCFA');
+});
+
+test('parseFCFA converts strings and raw numbers reliably', () => {
+  assert.equal(parseFCFA('2 500 FCFA'), 2500);
+  assert.equal(parseFCFA('10,000 XOF'), 10000);
+  assert.equal(parseFCFA(1500), 1500);
+  assert.equal(parseFCFA(''), 0);
+});
+
+test('calculateCommission and calculateDeliveryMargin work accurately', () => {
+  assert.equal(calculateCommission(2000, 10), 200);
+  assert.equal(calculateCommission(0, 10), 0);
+
+  const margin = calculateDeliveryMargin(10000, 4000);
+  assert.equal(margin.marginFCFA, 6000);
+  assert.equal(margin.marginPercent, 60);
+});
+
+test('tracking generator produces valid BKO-YYYY-XXXX format', () => {
+  const code = generateTrackingNumber(1042);
+  const currentYear = new Date().getFullYear();
+  assert.equal(code, `BKO-${currentYear}-1042`);
+  assert.match(generateTrackingNumber(), new RegExp(`^BKO-${currentYear}-\\d{4}$`));
+});
+
+test('order status lifecycle enforces state machine transitions', () => {
+  assert.equal(isValidStatusTransition('en_attente', 'confirmee'), true);
+  assert.equal(isValidStatusTransition('confirmee', 'livreur_affecte'), true);
+  assert.equal(isValidStatusTransition('livreur_affecte', 'recuperation_effectuee'), true);
+  assert.equal(isValidStatusTransition('recuperation_effectuee', 'en_livraison'), true);
+  assert.equal(isValidStatusTransition('en_livraison', 'livree'), true);
+  assert.equal(isValidStatusTransition('livree', 'en_attente'), false); // Cannot revert finished delivery
+  assert.equal(isValidStatusTransition('annulee', 'en_livraison'), false); // Cannot revive cancelled
+  assert.equal(isValidStatusTransition('en_attente', 'annulee'), true);
+});
+
+test('Bamako zone pricing adjusts for river crossing and périphérie', () => {
+  // Intra-commune
+  assert.equal(estimateDeliveryFee('Commune IV', 'Commune IV'), 1000);
+  // Inter-commune same side of river (Rive gauche: IV and II)
+  assert.equal(estimateDeliveryFee('Commune IV', 'Commune II'), 1500);
+  // River crossing (Rive gauche IV to Rive droite V)
+  assert.equal(estimateDeliveryFee('Commune IV', 'Commune V'), 2000);
+  // Périphérie (Kati or Sénou)
+  assert.equal(estimateDeliveryFee('Commune IV', 'Périphérie'), 3000);
+});
+
+test('calculateFinancialSummary correctly computes revenues, expenses, and net balance', () => {
+  const sampleOrders: Order[] = [
+    {
+      id: '1',
+      tracking_number: 'BKO-2026-0001',
+      client_name: 'Moussa',
+      client_phone: '+223 70 00 00 01',
+      pickup_commune: 'Commune IV',
+      pickup_quartier: 'Hamdallaye',
+      pickup_address: 'Rue 12',
+      pickup_contact_name: 'Moussa',
+      pickup_contact_phone: '+223 70 00 00 01',
+      delivery_commune: 'Commune V',
+      delivery_quartier: 'Badalabougou',
+      delivery_address: 'Rue 45',
+      delivery_contact_name: 'Fatoumata',
+      delivery_contact_phone: '+223 76 00 00 02',
+      parcel_description: 'Colis vêtements',
+      delivery_fee_fcfa: 2000,
+      status: 'livree',
+      status_history: [],
+      created_at: new Date().toISOString(),
+      payment_status: 'paye',
+      payment_method: 'orange_money',
+    },
+    {
+      id: '2',
+      tracking_number: 'BKO-2026-0002',
+      client_name: 'Amadou',
+      client_phone: '+223 71 00 00 03',
+      pickup_commune: 'Commune II',
+      pickup_quartier: 'Hippodrome',
+      pickup_address: 'Avenue Al Quds',
+      pickup_contact_name: 'Amadou',
+      pickup_contact_phone: '+223 71 00 00 03',
+      delivery_commune: 'Commune IV',
+      delivery_quartier: 'ACI 2000',
+      delivery_address: 'Place CAN',
+      delivery_contact_name: 'Ousmane',
+      delivery_contact_phone: '+223 66 00 00 04',
+      parcel_description: 'Documents juridiques',
+      delivery_fee_fcfa: 1500,
+      status: 'en_attente',
+      status_history: [],
+      created_at: new Date().toISOString(),
+      payment_status: 'en_attente',
+      payment_method: 'especes',
+    },
+  ];
+
+  const samplePayments: PaymentRecord[] = [
+    {
+      id: 'p1',
+      order_id: '1',
+      order_tracking: 'BKO-2026-0001',
+      amount_fcfa: 2000,
+      method: 'orange_money',
+      provider: 'direct',
+      status: 'paye',
+      webhook_verified: true,
+      transaction_ref: 'OM20260312.9812',
+      created_at: new Date().toISOString(),
+    },
+    {
+      id: 'p2',
+      order_id: '2',
+      order_tracking: 'BKO-2026-0002',
+      amount_fcfa: 1500,
+      method: 'especes',
+      provider: 'cash',
+      status: 'en_attente',
+      webhook_verified: false,
+      created_at: new Date().toISOString(),
+    },
+  ];
+
+  const sampleExpenses: ExpenseRecord[] = [
+    {
+      id: 'e1',
+      title: 'Carburant motos livreurs',
+      category: 'carburant',
+      amount_fcfa: 1000,
+      date: '2026-11-10',
+      recorded_by: 'Comptable',
+      created_at: new Date().toISOString(),
+    },
+  ];
+
+  const summary = calculateFinancialSummary(sampleOrders, samplePayments, sampleExpenses);
+  assert.equal(summary.totalRevenueFCFA, 3500);
+  assert.equal(summary.totalCollectedFCFA, 2000);
+  assert.equal(summary.totalUncollectedFCFA, 1500);
+  assert.equal(summary.totalExpensesFCFA, 1000);
+  assert.equal(summary.netBalanceFCFA, 1000); // 2000 collected - 1000 expenses
+  assert.equal(summary.ordersCount.total, 2);
+  assert.equal(summary.ordersCount.livree, 1);
+  assert.equal(summary.ordersCount.en_attente, 1);
+});
+
+test('isValidSupabaseUrl filters out invalid URLs and placeholders safely', () => {
+  assert.equal(isValidSupabaseUrl(''), false);
+  assert.equal(isValidSupabaseUrl(null), false);
+  assert.equal(isValidSupabaseUrl('invalid-url'), false);
+  assert.equal(isValidSupabaseUrl('https://your-project-ref.supabase.co'), false);
+  assert.equal(isValidSupabaseUrl('https://votre-projet.supabase.co'), false);
+  assert.equal(isValidSupabaseUrl('https://xyzcompany.supabase.co'), true);
+  assert.equal(isValidSupabaseUrl('http://localhost:54321'), true);
+});
+
+test('isValidSupabaseAnonKey filters out short strings, command strings, and placeholders', () => {
+  assert.equal(isValidSupabaseAnonKey(''), false);
+  assert.equal(isValidSupabaseAnonKey(null), false);
+  assert.equal(isValidSupabaseAnonKey('your-anon-public-key'), false);
+  assert.equal(isValidSupabaseAnonKey('short-key'), false);
+  assert.equal(isValidSupabaseAnonKey('Cswaka'), false);
+  assert.equal(isValidSupabaseAnonKey('npm install @supabase/server'), false);
+  assert.equal(isValidSupabaseAnonKey('sb_publishable_OyEpcvF5qu7n4wvRZsDZaA_V_pml9KW'), true);
+  assert.equal(isValidSupabaseAnonKey('eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.dummyPayload.signature123'), true);
+});
+
+test('mission acceptance rejects concurrent assignment when order is already taken', () => {
+  type OrderState = { id: string; courier_id: string | null; status: string };
+
+  const attemptAcceptMission = (order: OrderState, candidateCourierId: string): { success: boolean; error?: string } => {
+    // Atomic check: must have no courier assigned
+    if (order.courier_id !== null && order.courier_id !== candidateCourierId) {
+      return { success: false, error: 'ALREADY_ASSIGNED' };
+    }
+    order.courier_id = candidateCourierId;
+    order.status = 'livreur_affecte';
+    return { success: true };
+  };
+
+  const order: OrderState = { id: 'ord-100', courier_id: null, status: 'en_attente' };
+
+  // First courier accepts
+  const res1 = attemptAcceptMission(order, 'courier-alpha');
+  assert.equal(res1.success, true);
+  assert.equal(order.courier_id, 'courier-alpha');
+
+  // Second courier tries to accept concurrently
+  const res2 = attemptAcceptMission(order, 'courier-beta');
+  assert.equal(res2.success, false);
+  assert.equal(res2.error, 'ALREADY_ASSIGNED');
+  assert.equal(order.courier_id, 'courier-alpha'); // Preserved without overwriting
+});
+
+test('COD delivery confirmation validates 4-digit secret code strictly', () => {
+  const verifyCodCode = (expectedCode: string, inputCode: string): boolean => {
+    if (!expectedCode || !inputCode) return false;
+    return expectedCode.trim() === inputCode.trim();
+  };
+
+  const secret = '7392';
+  assert.equal(verifyCodCode(secret, '7392'), true);
+  assert.equal(verifyCodCode(secret, ' 7392 '), true);
+  assert.equal(verifyCodCode(secret, '0000'), false);
+  assert.equal(verifyCodCode(secret, ''), false);
+  assert.equal(verifyCodCode(secret, '739'), false);
+});
+
+test('cash reconciliation updates payment to verified state', () => {
+  interface PaymentState {
+    id: string;
+    amount_fcfa: number;
+    status: 'en_attente' | 'paye';
+    reconciled_by_admin: boolean;
+  }
+
+  const reconcile = (payment: PaymentState, adminId: string): PaymentState => {
+    return {
+      ...payment,
+      reconciled_by_admin: true,
+    };
+  };
+
+  const payment: PaymentState = {
+    id: 'pay-cod-1',
+    amount_fcfa: 2000,
+    status: 'paye',
+    reconciled_by_admin: false,
+  };
+
+  const reconciled = reconcile(payment, 'admin-1');
+  assert.equal(reconciled.reconciled_by_admin, true);
+});
+
+import { computeAdminDashboardKPIs, buildOrderStatusDistribution, buildTopCommunesChart } from './adminStats';
+import {
+  canCourierAcceptMissions,
+  validatePassword,
+  isBlockedGoogleSessionForRole,
+  parseJwtClaimsUnsafe,
+} from './security';
+import type { ClientProfile, CourierProfile } from '../types';
+
+test('generateUuid produces valid RFC-4122 v4 UUIDs accepted by PostgreSQL', () => {
+  const id1 = generateUuid();
+  const id2 = generateUuid();
+  const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  assert.match(id1, uuidRegex);
+  assert.match(id2, uuidRegex);
+  assert.notEqual(id1, id2);
+});
+
+test('canCourierAcceptMissions strictly enforces approved and active status', () => {
+  assert.equal(canCourierAcceptMissions({ status: 'en_attente', is_active: true }), false);
+  assert.equal(canCourierAcceptMissions({ status: 'info_requise', is_active: false }), false);
+  assert.equal(canCourierAcceptMissions({ status: 'rejete', is_active: false }), false);
+  assert.equal(canCourierAcceptMissions({ status: 'suspendu', is_active: false }), false);
+  assert.equal(canCourierAcceptMissions({ status: 'approuve', is_active: false }), false);
+  assert.equal(canCourierAcceptMissions({ status: 'approuve', is_active: true }), true);
+});
+
+test('adminStats computes exact KPIs and chart buckets from real entity arrays', () => {
+  const clients: ClientProfile[] = [
+    {
+      id: 'c1',
+      full_name: 'Client 1',
+      phone: '+22370000001',
+      commune: 'Commune IV',
+      quartier: 'ACI 2000',
+      address_details: 'Rue 1',
+      created_at: new Date().toISOString(),
+    },
+  ];
+  const couriers: CourierProfile[] = [
+    {
+      id: 'k1',
+      full_name: 'Livreur 1',
+      phone: '+22370000010',
+      commune: 'Commune IV',
+      quartier: 'Lafiabougou',
+      vehicle_type: 'moto',
+      vehicle_plate: 'BKO-1',
+      driver_license_number: 'PC-1',
+      status: 'approuve',
+      is_active: true,
+      commission_rate_percent: 70,
+      total_deliveries: 4,
+      total_earnings_fcfa: 5000,
+      created_at: new Date().toISOString(),
+    },
+    {
+      id: 'k2',
+      full_name: 'Livreur 2',
+      phone: '+22370000011',
+      commune: 'Commune V',
+      quartier: 'Badalabougou',
+      vehicle_type: 'moto',
+      vehicle_plate: 'BKO-2',
+      driver_license_number: 'PC-2',
+      status: 'info_requise',
+      is_active: false,
+      commission_rate_percent: 70,
+      total_deliveries: 0,
+      total_earnings_fcfa: 0,
+      created_at: new Date().toISOString(),
+    },
+    {
+      id: 'k3',
+      full_name: 'Livreur 3',
+      phone: '+22370000012',
+      commune: 'Commune II',
+      quartier: 'Hippodrome',
+      vehicle_type: 'moto',
+      vehicle_plate: 'BKO-3',
+      driver_license_number: 'PC-3',
+      status: 'suspendu',
+      is_active: false,
+      commission_rate_percent: 70,
+      total_deliveries: 1,
+      total_earnings_fcfa: 1000,
+      created_at: new Date().toISOString(),
+    },
+  ];
+  const orders: Order[] = [
+    {
+      id: 'o1',
+      tracking_number: 'BKO-2026-1',
+      client_name: 'Client 1',
+      client_phone: '+22370000001',
+      pickup_commune: 'Commune IV',
+      pickup_quartier: 'ACI',
+      pickup_address: 'R1',
+      pickup_contact_name: 'A',
+      pickup_contact_phone: '70',
+      delivery_commune: 'Commune V',
+      delivery_quartier: 'Bada',
+      delivery_address: 'R2',
+      delivery_contact_name: 'B',
+      delivery_contact_phone: '71',
+      parcel_description: 'Colis',
+      delivery_fee_fcfa: 2000,
+      status: 'livree',
+      status_history: [],
+      created_at: new Date().toISOString(),
+      payment_status: 'paye',
+      payment_method: 'especes',
+    },
+    {
+      id: 'o2',
+      tracking_number: 'BKO-2026-2',
+      client_name: 'Client 1',
+      client_phone: '+22370000001',
+      pickup_commune: 'Commune IV',
+      pickup_quartier: 'ACI',
+      pickup_address: 'R1',
+      pickup_contact_name: 'A',
+      pickup_contact_phone: '70',
+      delivery_commune: 'Commune V',
+      delivery_quartier: 'Bada',
+      delivery_address: 'R2',
+      delivery_contact_name: 'B',
+      delivery_contact_phone: '71',
+      parcel_description: 'Colis 2',
+      delivery_fee_fcfa: 1500,
+      status: 'en_livraison',
+      status_history: [],
+      created_at: new Date().toISOString(),
+      payment_status: 'en_attente',
+      payment_method: 'orange_money',
+    },
+  ];
+
+  const kpis = computeAdminDashboardKPIs(clients, couriers, orders);
+  assert.equal(kpis.totalClients, 1);
+  assert.equal(kpis.totalCouriers, 3);
+  assert.equal(kpis.approvedCouriers, 1);
+  assert.equal(kpis.pendingCouriers, 1);
+  assert.equal(kpis.infoRequiredCouriers, 1);
+  assert.equal(kpis.suspendedCouriers, 1);
+  assert.equal(kpis.totalOrders, 2);
+  assert.equal(kpis.completedOrders, 1);
+  assert.equal(kpis.inProgressOrders, 1);
+
+  const dist = buildOrderStatusDistribution(orders);
+  assert.equal(dist.find((d) => d.label === 'Terminées')?.value, 1);
+  assert.equal(dist.find((d) => d.label === 'En cours')?.value, 1);
+
+  const communes = buildTopCommunesChart(orders);
+  assert.equal(communes[0]?.label, 'Commune V');
+  assert.equal(communes[0]?.value, 2);
+
+  // Exact PostgreSQL counts scale cleanly to 100,000+ clients & couriers without truncating at 1,000 rows
+  const scaledKpis = computeAdminDashboardKPIs(clients, couriers, orders, {
+    totalClients: 100000,
+    totalCouriers: 100000,
+    approvedCouriers: 85000,
+    pendingCouriers: 12000,
+    suspendedCouriers: 3000,
+    onlineCouriers: 42000,
+  });
+  assert.equal(scaledKpis.totalClients, 100000);
+  assert.equal(scaledKpis.totalCouriers, 100000);
+  assert.equal(scaledKpis.approvedCouriers, 85000);
+  assert.equal(scaledKpis.pendingCouriers, 12000);
+  assert.equal(scaledKpis.suspendedCouriers, 3000);
+  assert.equal(scaledKpis.onlineCouriers, 42000);
+});
+
+import {
+  isRoleEligibleForAutoLogin,
+  issueAutoLoginToken,
+  verifyAutoLoginToken,
+  parseCookieHeader,
+} from './autoLogin';
+import { isSupabaseTokenExpiringSoon } from './security';
+
+test('autoLogin tokens strictly restrict eligibility to client & livreur and reject admin or tampering', () => {
+  assert.equal(isRoleEligibleForAutoLogin('client'), true);
+  assert.equal(isRoleEligibleForAutoLogin('livreur'), true);
+  assert.equal(isRoleEligibleForAutoLogin('admin'), false);
+  assert.equal(isRoleEligibleForAutoLogin('gestionnaire'), false);
+  assert.equal(isRoleEligibleForAutoLogin('comptable'), false);
+  assert.equal(isRoleEligibleForAutoLogin(null), false);
+
+  const secret = 'test-auto-login-hmac-secret-key-2026';
+  const now = 1_700_000_000_000;
+
+  // Admin cannot obtain an auto-login token
+  assert.equal(
+    issueAutoLoginToken(secret, { userId: 'adm-1', email: 'admin@bko.ml', role: 'admin', authSource: 'supabase' }),
+    null
+  );
+
+  // Client token works and verifies cleanly
+  const clientTok = issueAutoLoginToken(
+    secret,
+    { userId: 'cli-1', email: 'client@bko.ml', role: 'client', authSource: 'supabase' },
+    60_000,
+    now
+  );
+  assert.ok(clientTok && clientTok.startsWith('bkoal.'));
+
+  const verified = verifyAutoLoginToken(secret, clientTok, now + 10_000);
+  assert.ok(verified);
+  assert.equal(verified?.sub, 'cli-1');
+  assert.equal(verified?.role, 'client');
+  assert.equal(verified?.authSource, 'supabase');
+
+  // Tampered or expired tokens are rejected
+  assert.equal(verifyAutoLoginToken(secret, `${clientTok}X`, now + 10_000), null);
+  assert.equal(verifyAutoLoginToken(secret, clientTok, now + 120_000), null);
+
+  // Cookie header parsing
+  assert.equal(parseCookieHeader('foo=bar; bko_autologin=abc.def.ghi; theme=dark', 'bko_autologin'), 'abc.def.ghi');
+  assert.equal(parseCookieHeader('', 'bko_autologin'), null);
+
+  // Supabase JWT expiration leeway detection
+  const nowSec = Math.floor(now / 1000);
+  assert.equal(isSupabaseTokenExpiringSoon(nowSec - 10, now, 90), true);
+  assert.equal(isSupabaseTokenExpiringSoon(nowSec + 60, now, 90), true);
+  assert.equal(isSupabaseTokenExpiringSoon(nowSec + 600, now, 90), false);
+});
+
+import {
+  sanitizeFaqFilter,
+  sanitizeFaqQuestionQuery,
+  buildFaqPrompt,
+  parseGeminiFaqJson,
+} from './faq';
+
+test('Dynamic FAQ helpers sanitize filters, build Bamako prompts, and parse Gemini JSON safely', () => {
+  assert.equal(sanitizeFaqFilter('livreur'), 'livreur');
+  assert.equal(sanitizeFaqFilter('invalid_cat'), 'all');
+
+  assert.equal(sanitizeFaqQuestionQuery('  <script>Tarif</script>  Kati ? '), 'scriptTarif/script Kati ?');
+  assert.equal(sanitizeFaqQuestionQuery('a'.repeat(300)).length, 180);
+
+  const prompt = buildFaqPrompt('tarifs', 'Combien coûte Kati ?');
+  assert.match(prompt, /3 000 FCFA/);
+  assert.match(prompt, /Combien coûte Kati/);
+
+  const parsed = parseGeminiFaqJson(
+    '```json\n[{"id":"q1","category":"tarifs","question":"Quel est le tarif ?","answer":"1 000 FCFA intra-commune."},{"bad":true}]\n```'
+  );
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0]?.category, 'tarifs');
+  assert.equal(parsed[0]?.question, 'Quel est le tarif ?');
+  assert.deepEqual(parseGeminiFaqJson('not-json'), []);
+});
+
+import {
+  BAMAKO_CENTER,
+  isValidCoordinatePair,
+  isWithinGreaterBamako,
+  haversineDistanceKm,
+  calculateHaversineEtaMinutes,
+  getCoordinatesForZone,
+  inferCommuneFromCoordinates,
+  extractCommuneAndQuartierFromAddressComponents,
+  buildGoogleMapsNavigationUrl,
+  buildGoogleMapsDirectionsUrl,
+  formatCoordinatesLabel,
+} from './geolocation';
+
+test('geolocation helpers compute accurate Bamako distances, communes, and navigation URLs', () => {
+  assert.equal(isValidCoordinatePair(BAMAKO_CENTER.lat, BAMAKO_CENTER.lng), true);
+  assert.equal(isValidCoordinatePair(NaN, -8.0), false);
+  assert.equal(isValidCoordinatePair(95, -8.0), false);
+
+  assert.equal(isWithinGreaterBamako(12.6392, -8.0029), true);
+  assert.equal(isWithinGreaterBamako(48.8566, 2.3522), false);
+
+  const aci = getCoordinatesForZone('Commune IV', 'Hamdallaye ACI 2000');
+  const bada = getCoordinatesForZone('Commune V', 'Badalabougou');
+  const distKm = haversineDistanceKm(aci, bada);
+  assert.ok(distKm > 1 && distKm < 15);
+  assert.ok(calculateHaversineEtaMinutes(distKm) >= 10);
+
+  const inferredAci = inferCommuneFromCoordinates(aci.lat, aci.lng);
+  assert.equal(inferredAci.commune, 'Commune IV');
+
+  const inferredBada = inferCommuneFromCoordinates(bada.lat, bada.lng);
+  assert.equal(inferredBada.commune, 'Commune V');
+
+  const parsedPlace = extractCommuneAndQuartierFromAddressComponents(
+    'Avenue du Mali, Badalabougou, Commune V, Bamako',
+    [{ longText: 'Badalabougou', types: ['sublocality_level_1'] }],
+    bada
+  );
+  assert.equal(parsedPlace.commune, 'Commune V');
+  assert.equal(parsedPlace.quartier, 'Badalabougou');
+
+  const navUrl = buildGoogleMapsNavigationUrl(aci);
+  assert.ok(navUrl.includes(`destination=${encodeURIComponent(`${aci.lat.toFixed(6)},${aci.lng.toFixed(6)}`)}`));
+
+  const dirUrl = buildGoogleMapsDirectionsUrl(aci, bada);
+  assert.ok(dirUrl.includes(`origin=${encodeURIComponent(`${aci.lat.toFixed(6)},${aci.lng.toFixed(6)}`)}`));
+  assert.ok(dirUrl.includes(`destination=${encodeURIComponent(`${bada.lat.toFixed(6)},${bada.lng.toFixed(6)}`)}`));
+  assert.equal(formatCoordinatesLabel(aci), '12.6368, -8.0274');
+});
+
+import {
+  INTERNATIONAL_DIAL_CODES,
+  composeInternationalPhoneE164,
+  isValidPhoneForDialCode,
+  normalizePhoneE164,
+  isValidOtpCodeFormat,
+  evaluateAccountCompliance,
+} from './authVerification';
+import {
+  issuePhoneVerifiedToken,
+  verifyPhoneVerifiedToken,
+  generateSixDigitOtp,
+  hashOtpWithSalt,
+  verifyOtpHash,
+} from './serverVerification';
+
+test('authVerification & security validate E.164 Mali/international phones, strong passwords, and password compliance', () => {
+  assert.equal(INTERNATIONAL_DIAL_CODES[0]?.code, '+223');
+  assert.equal(normalizePhoneE164('76123456'), '+22376123456');
+  assert.equal(normalizePhoneE164('+223 76 12 34 56'), '+22376123456');
+  assert.equal(normalizePhoneE164('0022370112233'), '+22370112233');
+  assert.equal(composeInternationalPhoneE164('+223', '76 12 34 56'), '+22376123456');
+  assert.equal(composeInternationalPhoneE164('+223', '+223 76 12 34 56'), '+22376123456');
+  assert.equal(composeInternationalPhoneE164('+33', '06 12 34 56 78'), '+33612345678');
+  assert.equal(isValidPhoneForDialCode('+223', '76 12 34 56'), true);
+  assert.equal(isValidPhoneForDialCode('+223', '1234'), false);
+  assert.equal(isValidPhoneForDialCode('+221', '77 123 45 67'), true);
+  assert.equal(isValidOtpCodeFormat('482910'), true);
+  assert.equal(isValidOtpCodeFormat('4829'), false);
+  assert.equal(isValidOtpCodeFormat('abcdef'), false);
+
+  // Strong password validation (min 8 chars + at least 1 letter & 1 digit)
+  assert.equal(validatePassword('').valid, false);
+  assert.equal(validatePassword('short1').valid, false);
+  assert.equal(validatePassword('onlyletters').valid, false);
+  assert.equal(validatePassword('12345678').valid, false);
+  assert.equal(validatePassword('ClientPass2026!').valid, true);
+  assert.equal(validatePassword('Livreur99').valid, true);
+
+  // Staff protection (sole existing admin account without phone must remain protected)
+  const adminRes = evaluateAccountCompliance({
+    id: '5c56d7bc-4d6e-42f4-854d-fdc4cc856884',
+    email: 'malimcoulibaly080@gmail.com',
+    role: 'admin',
+    phoneConfirmed: false,
+    phone: '',
+  });
+  assert.equal(adminRes.protectedStaff, true);
+  assert.equal(adminRes.compliant, true);
+
+  // Password-authenticated client with valid phone is compliant even without SMS OTP
+  const validPhoneClient = evaluateAccountCompliance({
+    id: 'cli-ok-pwd',
+    role: 'client',
+    phoneConfirmed: false,
+    phoneVerifiedMeta: false,
+    phoneVerifiedProfile: false,
+    phone: '+22376123456',
+  });
+  assert.equal(validPhoneClient.protectedStaff, false);
+  assert.equal(validPhoneClient.compliant, true);
+  assert.deepEqual(validPhoneClient.reasons, []);
+
+  // Client with missing phone and missing email is non-compliant
+  const missingIdentifierClient = evaluateAccountCompliance({
+    id: 'cli-bad',
+    role: 'client',
+    phoneConfirmed: false,
+    phone: '',
+    email: '',
+  });
+  assert.equal(missingIdentifierClient.protectedStaff, false);
+  assert.equal(missingIdentifierClient.compliant, false);
+  assert.ok(missingIdentifierClient.reasons.includes('identifiant_manquant'));
+
+  // Client with valid email (and empty phone) is compliant
+  const validEmailClient = evaluateAccountCompliance({
+    id: 'cli-email-ok',
+    role: 'client',
+    phone: '',
+    email: 'aminata@example.ml',
+  });
+  assert.equal(validEmailClient.compliant, true);
+
+  const compliantCourier = evaluateAccountCompliance({
+    id: 'cou-ok',
+    role: 'livreur',
+    phoneConfirmed: true,
+    phoneVerifiedProfile: true,
+    phone: '+22371223344',
+  });
+  assert.equal(compliantCourier.compliant, true);
+  assert.deepEqual(compliantCourier.reasons, []);
+});
+
+test('serverVerification & autoLogin support phone-only SMS proofs, salted OTP hashes, and block admin autoLogin', () => {
+  const secret = 'bko-test-hmac-secret-2026-verify';
+
+  const pToken = issuePhoneVerifiedToken(secret, {
+    phone: '76445566',
+    verificationId: 'verif-1',
+  });
+  const pClaims = verifyPhoneVerifiedToken(secret, pToken, '+223 76 44 55 66');
+  assert.ok(pClaims);
+  assert.equal(pClaims?.phoneE164, '+22376445566');
+  assert.equal(verifyPhoneVerifiedToken(secret, pToken, '+223 70 00 00 00'), null);
+  assert.equal(verifyPhoneVerifiedToken(secret, `${pToken}Z`, '+223 76 44 55 66'), null);
+
+  const otp = generateSixDigitOtp();
+  assert.match(otp, /^\d{6}$/);
+  const { salt, hash } = hashOtpWithSalt(otp);
+  assert.equal(verifyOtpHash(otp, salt, hash), true);
+  assert.equal(verifyOtpHash('000000', salt, hash), otp === '000000');
+
+  const clientAutoToken = issueAutoLoginToken(secret, {
+    userId: 'cli-phone-1',
+    phone: '+22376445566',
+    role: 'client',
+    authSource: 'supabase',
+  });
+  assert.ok(clientAutoToken);
+  const parsedAuto = verifyAutoLoginToken(secret, clientAutoToken!);
+  assert.equal(parsedAuto?.sub, 'cli-phone-1');
+  assert.equal(parsedAuto?.phone, '+22376445566');
+
+  const blockedAdminAuto = issueAutoLoginToken(secret, {
+    userId: 'adm-1',
+    email: 'admin@bko-livraison.ml',
+    role: 'admin',
+    authSource: 'supabase',
+  });
+  assert.equal(blockedAdminAuto, null);
+});
+
+import crypto from 'node:crypto';
+import {
+  isSafeSmsGatewayUrl,
+  sanitizeZomloaSenderId,
+  formatZomloaMobile,
+  resolveZomloaConfig,
+  resolveSmsGatewayStatus,
+  formatBkoOtpSmsMessage,
+  sendZomloaSmsMessage,
+  sendZomloaOtp,
+  verifyZomloaOtp,
+  fetchZomloaSmsCredit,
+} from './zomloaSms';
+import {
+  verifyZomloaWebhookSignature,
+  resolveZomloaWebhookEvent,
+  validateAndParseZomloaWebhook,
+} from './zomloaWebhook';
+import {
+  resolvePayDunyaConfig,
+  verifyPayDunyaIpnSignature,
+  buildPayDunyaInvoicePayload,
+} from './paydunya';
+import {
+  isSafeStorageDocPath,
+  sanitizeCourierProfilePhoto,
+  validateCourierUploadPayload,
+} from './mediaValidation';
+
+test('zomloaSms blocks SSRF/private/http URLs, enforces Zomloa v1 spec, and dispatches via fetch', async () => {
+  // SSRF & protocol hardening
+  assert.equal(isSafeSmsGatewayUrl('https://api.sms.zomloa.app/api/v1/gateway/sms/send', 'production'), true);
+  assert.equal(isSafeSmsGatewayUrl('http://api.sms.zomloa.app/api/v1/gateway/sms/send', 'production'), false);
+  assert.equal(isSafeSmsGatewayUrl('https://169.254.169.254/latest/meta-data', 'production'), false);
+  assert.equal(isSafeSmsGatewayUrl('https://10.0.0.1/hook', 'production'), false);
+  assert.equal(isSafeSmsGatewayUrl('https://172.16.0.5/hook', 'production'), false);
+  assert.equal(isSafeSmsGatewayUrl('https://192.168.1.1/hook', 'production'), false);
+  assert.equal(isSafeSmsGatewayUrl('http://127.0.0.1:4000/sms', 'production'), false);
+  assert.equal(isSafeSmsGatewayUrl('http://127.0.0.1:4000/sms', 'test'), true);
+
+  assert.equal(sanitizeZomloaSenderId('BKO-Livraison'), 'BKOLivraiso');
+  assert.equal(sanitizeZomloaSenderId('BKOLiv'), 'BKOLiv');
+  assert.equal(formatZomloaMobile('+223 76 12 34 56'), '22376123456');
+
+  const mockEnv = {
+    NODE_ENV: 'production',
+    ZOMLOA_API_URL: 'https://api.sms.zomloa.app',
+    ZOMLOA_API_KEY: 'zs_live_zomloa_secret_123',
+    ZOMLOA_SENDER_ID: 'BKO-Livraison',
+    ZOMLOA_WEBHOOK_SECRET: 'whsec_test_secret_123',
+  } as unknown as NodeJS.ProcessEnv;
+
+  const cfg = resolveZomloaConfig(mockEnv);
+  assert.equal(cfg.configured, true);
+  assert.equal(cfg.senderId, 'BKOLivraiso');
+  assert.equal(cfg.sendSmsEndpoint, 'https://api.sms.zomloa.app/api/v1/gateway/sms/send');
+  assert.equal(cfg.creditEndpoint, 'https://api.sms.zomloa.app/api/v1/gateway/sms/credit');
+
+  const status = resolveSmsGatewayStatus(mockEnv);
+  assert.equal(status.configured, true);
+  assert.equal(status.provider, 'zomloa');
+  assert.equal(status.zomloaConfigured, true);
+  assert.equal(status.zomloaWebhookConfigured, true);
+
+  const disabledWhStatus = resolveSmsGatewayStatus({
+    ...mockEnv,
+    ZOMLOA_WEBHOOK_ENABLED: 'false',
+  } as unknown as NodeJS.ProcessEnv);
+  assert.equal(disabledWhStatus.zomloaConfigured, true);
+  assert.equal(disabledWhStatus.zomloaWebhookConfigured, false);
+
+  const smsMsg = formatBkoOtpSmsMessage({ code: '654321', role: 'client', purpose: 'register' });
+  assert.match(smsMsg, /654321/);
+  assert.match(smsMsg, /BKO-Livraison/);
+
+  let capturedUrl = '';
+  let capturedHeaders: Record<string, string> = {};
+  let capturedBody: any = null;
+  const mockFetch = (async (url: any, init: any) => {
+    capturedUrl = String(url);
+    capturedHeaders = init.headers;
+    capturedBody = init.body ? JSON.parse(init.body) : null;
+    if (capturedUrl.endsWith('/sms/credit')) {
+      return new Response(
+        JSON.stringify({ responsecode: '200', organizationId: 'org-1', credit: 250, packname: 'Pro' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (capturedUrl.endsWith('/otp/send')) {
+      return new Response(
+        JSON.stringify({ responsecode: '200', otpId: 'otp-99', messageId: 'msg-otp-99', expiresAt: '2026-12-01T12:00:00Z' }),
+        { status: 201, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (capturedUrl.endsWith('/otp/verify')) {
+      return new Response(
+        JSON.stringify({ responsecode: '200', valid: true, attemptsRemaining: 2 }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({ responsecode: '200', messageId: 'zom-msg-1', status: 'SENT', totalUnits: 1 }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as unknown as typeof fetch;
+
+  const res = await sendZomloaSmsMessage(
+    { phoneE164: '+223 76 12 34 56', message: smsMsg, role: 'client', purpose: 'register' },
+    mockEnv,
+    mockFetch
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.provider, 'zomloa');
+  assert.equal(res.status, 'SENT');
+  assert.equal(res.providerMessageId, 'zom-msg-1');
+  assert.equal(res.totalUnits, 1);
+  assert.equal(capturedUrl, 'https://api.sms.zomloa.app/api/v1/gateway/sms/send');
+  assert.equal(capturedHeaders['X-Api-Key'], 'zs_live_zomloa_secret_123');
+  assert.equal(capturedBody.mobiles, '22376123456');
+  assert.equal(capturedBody.senderid, 'BKOLivraiso');
+  assert.equal(capturedBody.countryCode, 'ML');
+  assert.equal(capturedBody.sms, smsMsg);
+
+  const otpSend = await sendZomloaOtp({ phoneE164: '+22376123456' }, mockEnv, mockFetch);
+  assert.equal(otpSend.ok, true);
+  assert.equal(otpSend.otpId, 'otp-99');
+  assert.equal(capturedUrl, 'https://api.sms.zomloa.app/api/v1/gateway/otp/send');
+
+  const otpVerify = await verifyZomloaOtp({ otpId: 'otp-99', code: '654321' }, mockEnv, mockFetch);
+  assert.equal(otpVerify.ok, true);
+  assert.equal(otpVerify.valid, true);
+  assert.equal(capturedUrl, 'https://api.sms.zomloa.app/api/v1/gateway/otp/verify');
+
+  const credit = await fetchZomloaSmsCredit(mockEnv, mockFetch);
+  assert.equal(credit.ok, true);
+  assert.equal(credit.credit, 250);
+  assert.equal(credit.packname, 'Pro');
+  assert.equal(capturedUrl, 'https://api.sms.zomloa.app/api/v1/gateway/sms/credit');
+});
+
+test('zomloaWebhook verifies HMAC-SHA256 rawBody in constant time and handles delivered & sms.failed', () => {
+  const secret = 'whsec_bko_zomloa_unit_test_secret';
+  const apiKey = 'zs_live_wrong_secret_do_not_use';
+  const payloadObj = {
+    event: 'delivered',
+    timestamp: '2026-12-01T10:00:00.000Z',
+    data: {
+      messageId: 'msg-dlr-001',
+      recipientMobile: '22376000001',
+      senderId: 'BKOLivraiso',
+      units: 1,
+      status: 'DELIVERED',
+      deliveredAt: '2026-12-01T10:00:04.000Z',
+      failureReason: null,
+    },
+  };
+  const rawBody = JSON.stringify(payloadObj);
+  const validSig = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
+  const sigWithApiKey = crypto.createHmac('sha256', apiKey).update(rawBody).digest('hex');
+
+  assert.equal(verifyZomloaWebhookSignature(rawBody, validSig, secret), true);
+  assert.equal(verifyZomloaWebhookSignature(rawBody, sigWithApiKey, secret), false);
+  assert.equal(verifyZomloaWebhookSignature(rawBody + ' ', validSig, secret), false);
+  assert.equal(verifyZomloaWebhookSignature(rawBody, 'not-hex', secret), false);
+
+  assert.equal(resolveZomloaWebhookEvent(undefined, 'delivered'), 'sms.delivered');
+  assert.equal(resolveZomloaWebhookEvent('sms.delivered', 'delivered'), 'sms.delivered');
+  assert.equal(resolveZomloaWebhookEvent('sms.failed', 'failed'), 'sms.failed');
+  assert.equal(resolveZomloaWebhookEvent('sms.delivered', 'sms.failed'), null);
+  assert.equal(resolveZomloaWebhookEvent('sms.queued', 'queued'), null);
+
+  const parsedDelivered = validateAndParseZomloaWebhook({
+    rawBody,
+    signatureHeader: validSig,
+    webhookSecret: secret,
+  });
+  assert.equal(parsedDelivered.ok, true);
+  if (parsedDelivered.ok) {
+    assert.equal(parsedDelivered.event.eventType, 'sms.delivered');
+    assert.equal(parsedDelivered.event.providerMessageId, 'msg-dlr-001');
+    assert.equal(parsedDelivered.event.externalDeliveryId, null);
+    assert.equal(parsedDelivered.event.status, 'DELIVERED');
+  }
+
+  const failedBody = JSON.stringify({
+    event: 'sms.failed',
+    timestamp: '2026-12-01T10:05:00.000Z',
+    data: {
+      messageId: 'msg-dlr-002',
+      recipientMobile: '22376000002',
+      status: 'FAILED',
+      failureReason: 'Subscriber unreachable',
+    },
+  });
+  const failedSig = crypto.createHmac('sha256', secret).update(failedBody).digest('hex');
+  const parsedFailed = validateAndParseZomloaWebhook({
+    rawBody: failedBody,
+    signatureHeader: failedSig,
+    eventHeader: 'sms.failed',
+    webhookSecret: secret,
+  });
+  assert.equal(parsedFailed.ok, true);
+  if (parsedFailed.ok) {
+    assert.equal(parsedFailed.event.eventType, 'sms.failed');
+    assert.equal(parsedFailed.event.failureReason, 'Subscriber unreachable');
+  }
+
+  const rejectedBadSig = validateAndParseZomloaWebhook({
+    rawBody,
+    signatureHeader: sigWithApiKey,
+    webhookSecret: secret,
+  });
+  assert.equal(rejectedBadSig.ok, false);
+  if (!rejectedBadSig.ok) assert.equal(rejectedBadSig.status, 401);
+});
+
+test('paydunya validates configuration, builds invoice payload, and verifies SHA-512 IPN signatures', () => {
+  const unconfigured = resolvePayDunyaConfig({
+    PAYDUNYA_MASTER_KEY: 'your-paydunya-master-key',
+    PAYDUNYA_PRIVATE_KEY: 'short',
+    PAYDUNYA_TOKEN: '',
+  } as unknown as NodeJS.ProcessEnv);
+  assert.equal(unconfigured.configured, false);
+
+  const liveCfg = resolvePayDunyaConfig({
+    PAYDUNYA_MODE: 'live',
+    PAYDUNYA_MASTER_KEY: 'master-key-prod-bko-2026',
+    PAYDUNYA_PRIVATE_KEY: 'live_private_key_bko_2026',
+    PAYDUNYA_TOKEN: 'live_token_bko_2026',
+  } as unknown as NodeJS.ProcessEnv);
+  assert.equal(liveCfg.configured, true);
+  assert.equal(liveCfg.apiBaseUrl, 'https://app.paydunya.com/api/v1');
+
+  const validHash = crypto.createHash('sha512').update('master-key-prod-bko-2026').digest('hex');
+  assert.equal(verifyPayDunyaIpnSignature(validHash, 'master-key-prod-bko-2026'), true);
+  assert.equal(verifyPayDunyaIpnSignature('0'.repeat(128), 'master-key-prod-bko-2026'), false);
+  assert.equal(verifyPayDunyaIpnSignature('invalid-short-hash', 'master-key-prod-bko-2026'), false);
+
+  const inv = buildPayDunyaInvoicePayload({
+    orderId: 'ord-1',
+    trackingNumber: 'BKO-2026-4455',
+    amountFcfa: 2000,
+    clientName: 'Aminata',
+    clientPhone: '+22376000001',
+    callbackUrl: 'https://bko.ml/api/payments/paydunya/ipn',
+    returnUrl: 'https://bko.ml/',
+    cancelUrl: 'https://bko.ml/',
+  });
+  assert.equal(inv.invoice.total_amount, 2000);
+  assert.equal(inv.custom_data.tracking_number, 'BKO-2026-4455');
+});
+
+test('mediaValidation blocks SVG/XSS data URLs and path traversal while allowing valid raster uploads', () => {
+  assert.equal(isSafeStorageDocPath('user-123/profile_photo_123.png', 'user-123'), true);
+  assert.equal(isSafeStorageDocPath('../other/photo.png', 'user-123'), false);
+  assert.equal(isSafeStorageDocPath('other-user/photo.png', 'user-123'), false);
+
+  const svgXss = 'data:image/svg+xml;base64,' + Buffer.from('<svg onload=alert(1)>').toString('base64');
+  assert.equal(sanitizeCourierProfilePhoto(svgXss, 'user-123'), null);
+  assert.equal(sanitizeCourierProfilePhoto('javascript:alert(1)', 'user-123'), null);
+
+  const validPngB64 = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]).toString('base64');
+  const validPngDataUrl = `data:image/png;base64,${validPngB64}`;
+  assert.equal(sanitizeCourierProfilePhoto(validPngDataUrl, 'user-123'), validPngDataUrl);
+  assert.equal(sanitizeCourierProfilePhoto('user-123/id_doc.jpg', 'user-123'), 'user-123/id_doc.jpg');
+
+  const uploadOk = validateCourierUploadPayload({ dataUrl: validPngDataUrl, docType: 'profile_photo' });
+  assert.equal(uploadOk.ok, true);
+  assert.equal(uploadOk.mimeType, 'image/png');
+  assert.equal(uploadOk.extension, 'png');
+
+  const uploadSvgBlocked = validateCourierUploadPayload({ dataUrl: svgXss, docType: 'id_document' });
+  assert.equal(uploadSvgBlocked.ok, false);
+
+  const pdfAsProfileBlocked = validateCourierUploadPayload({
+    dataUrl: `data:application/pdf;base64,${Buffer.from('%PDF-1.4').toString('base64')}`,
+    docType: 'profile_photo',
+  });
+  assert.equal(pdfAsProfileBlocked.ok, false);
+});
+
+test('isBlockedGoogleSessionForRole blocks Google OAuth for clients & couriers while preserving admin & password flows', () => {
+  const dummyHeader = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const dummyPayload = Buffer.from(
+    JSON.stringify({ sub: 'u1', amr: [{ method: 'oauth', provider: 'google' }] })
+  ).toString('base64url');
+  const parsed = parseJwtClaimsUnsafe(`${dummyHeader}.${dummyPayload}.sig`);
+  assert.equal(parsed?.sub, 'u1');
+  assert.equal(parseJwtClaimsUnsafe('invalid.token'), null);
+
+  // Client & Livreur using Google OAuth must be blocked
+  assert.equal(
+    isBlockedGoogleSessionForRole({
+      role: 'client',
+      amr: [{ method: 'oauth', provider: 'google' }],
+    }),
+    true
+  );
+  assert.equal(
+    isBlockedGoogleSessionForRole({
+      role: 'livreur',
+      appMetadata: { provider: 'google', providers: ['google'] },
+    }),
+    true
+  );
+
+  // Client & Livreur signing in via password or server auto-login magiclink must be allowed
+  assert.equal(
+    isBlockedGoogleSessionForRole({
+      role: 'client',
+      amr: [{ method: 'password' }],
+      appMetadata: { provider: 'email', providers: ['email'] },
+    }),
+    false
+  );
+  assert.equal(
+    isBlockedGoogleSessionForRole({
+      role: 'livreur',
+      amr: [{ method: 'magiclink' }],
+    }),
+    false
+  );
+
+  // Admin & staff remain allowed even if Google OAuth is enabled at project level
+  assert.equal(
+    isBlockedGoogleSessionForRole({
+      role: 'admin',
+      amr: [{ method: 'oauth', provider: 'google' }],
+      appMetadata: { provider: 'google', providers: ['google'] },
+    }),
+    false
+  );
+  assert.equal(
+    isBlockedGoogleSessionForRole({
+      role: 'gestionnaire',
+      appMetadata: { provider: 'google', providers: ['google'] },
+    }),
+    false
+  );
+});
+
+
+

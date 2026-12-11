@@ -1,0 +1,6 @@
+{
+  "name": "BKO-Livraison",
+  "description": "Plateforme professionnelle de gestion de livraison et logistique urbaine à Bamako (Mali).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
