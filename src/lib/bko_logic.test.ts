@@ -5,6 +5,13 @@ import { generateTrackingNumber, isValidStatusTransition } from './tracking';
 import { estimateDeliveryFee } from './zones';
 import { calculateFinancialSummary } from './accounting';
 import { isValidSupabaseUrl, isValidSupabaseAnonKey, generateUuid } from './supabase';
+import {
+  DEFAULT_COURIER_COMMISSION_PERCENT,
+  canAcceptCashMissionWithWallet,
+  computeCourierFinancialLedger,
+  computeOrderCommissionSplit,
+  computePlatformRevenueSummary,
+} from './commission';
 import { Order, PaymentRecord, ExpenseRecord } from '../types';
 
 test('formatFCFA formats amounts cleanly with Mali currency symbol', () => {
@@ -1027,6 +1034,167 @@ test('isBlockedGoogleSessionForRole blocks Google OAuth for clients & couriers w
     false
   );
 });
+
+test('80/20 commission split, courier prepaid wallet ledger & cash lock behave accurately', () => {
+  assert.equal(DEFAULT_COURIER_COMMISSION_PERCENT, 80);
+
+  const split = computeOrderCommissionSplit(2000, 80);
+  assert.equal(split.courierRatePercent, 80);
+  assert.equal(split.platformRatePercent, 20);
+  assert.equal(split.courierShareFcfa, 1600);
+  assert.equal(split.platformShareFcfa, 400);
+  assert.equal(split.courierShareFcfa + split.platformShareFcfa, 2000);
+
+  // Odd amount rounding preserves exact sum
+  const oddSplit = computeOrderCommissionSplit(1555, 80);
+  assert.equal(oddSplit.courierShareFcfa + oddSplit.platformShareFcfa, 1555);
+
+  const sampleCourier = {
+    id: 'cour-w1',
+    full_name: 'Moussa',
+    phone: '+22376000001',
+    status: 'approuve' as const,
+    commission_rate_percent: 80,
+  };
+
+  const sampleOrders: Order[] = [
+    {
+      id: 'ord-cash-1',
+      tracking_number: 'BKO-2026-8001',
+      client_name: 'Client A',
+      client_phone: '+22370000001',
+      pickup_commune: 'Commune IV',
+      pickup_quartier: 'ACI 2000',
+      pickup_address: 'Rue 1',
+      pickup_contact_name: 'Client A',
+      pickup_contact_phone: '+22370000001',
+      delivery_commune: 'Commune V',
+      delivery_quartier: 'Badalabougou',
+      delivery_address: 'Rue 2',
+      delivery_contact_name: 'Dest A',
+      delivery_contact_phone: '+22370000002',
+      parcel_description: 'Colis',
+      delivery_fee_fcfa: 2000,
+      courier_id: 'cour-w1',
+      status: 'livree',
+      status_history: [],
+      created_at: '2026-12-01T10:00:00Z',
+      payment_status: 'paye',
+      payment_method: 'especes',
+    },
+    {
+      id: 'ord-om-1',
+      tracking_number: 'BKO-2026-8002',
+      client_name: 'Client B',
+      client_phone: '+22370000003',
+      pickup_commune: 'Commune IV',
+      pickup_quartier: 'Hamdallaye',
+      pickup_address: 'Rue 3',
+      pickup_contact_name: 'Client B',
+      pickup_contact_phone: '+22370000003',
+      delivery_commune: 'Commune IV',
+      delivery_quartier: 'Lafiabougou',
+      delivery_address: 'Rue 4',
+      delivery_contact_name: 'Dest B',
+      delivery_contact_phone: '+22370000004',
+      parcel_description: 'Colis OM',
+      delivery_fee_fcfa: 1000,
+      courier_id: 'cour-w1',
+      status: 'livree',
+      status_history: [],
+      created_at: '2026-12-01T11:00:00Z',
+      payment_status: 'paye',
+      payment_method: 'orange_money',
+    },
+  ];
+
+  const ledgerBeforeTopup = computeCourierFinancialLedger({
+    courier: sampleCourier,
+    orders: sampleOrders,
+    walletEvents: [],
+    payments: [],
+  });
+
+  // 20% of 2000 cash = 400 FCFA due -> walletBalance = -400 FCFA
+  assert.equal(ledgerBeforeTopup.platformCommissionTotalFcfa, 600); // 400 + 200
+  assert.equal(ledgerBeforeTopup.cashPlatformCommissionDueFcfa, 400);
+  assert.equal(ledgerBeforeTopup.walletBalanceFcfa, -400);
+  assert.equal(ledgerBeforeTopup.netOwedToCourierFcfa, 800); // 80% of 1000 OM order
+
+  const ledgerAfterTopupAndPayout = computeCourierFinancialLedger({
+    courier: sampleCourier,
+    orders: sampleOrders,
+    walletEvents: [
+      {
+        id: 'ev-1',
+        courier_id: 'cour-w1',
+        event_type: 'wallet_topup',
+        amount_fcfa: 5000,
+        created_at: '2026-12-01T12:00:00Z',
+      },
+      {
+        id: 'ev-2',
+        courier_id: 'cour-w1',
+        event_type: 'courier_payout',
+        amount_fcfa: 800,
+        created_at: '2026-12-01T12:05:00Z',
+      },
+    ],
+    payments: [],
+  });
+
+  assert.equal(ledgerAfterTopupAndPayout.walletBalanceFcfa, 4600);
+  assert.equal(ledgerAfterTopupAndPayout.netOwedToCourierFcfa, 0);
+
+  const platform = computePlatformRevenueSummary({
+    couriers: [sampleCourier],
+    orders: sampleOrders,
+    walletEvents: [
+      {
+        id: 'ev-1',
+        courier_id: 'cour-w1',
+        event_type: 'wallet_topup',
+        amount_fcfa: 5000,
+        created_at: '2026-12-01T12:00:00Z',
+      },
+    ],
+    payments: [],
+  });
+
+  assert.equal(platform.summary.platformCommissionTotalFcfa, 600);
+  assert.equal(platform.summary.totalPlatformCollectedFcfa, 600);
+  assert.equal(platform.summary.pendingFromCouriersFcfa, 0);
+
+  // Cash mission gate when requirePositiveWalletForCash is enabled
+  const blocked = canAcceptCashMissionWithWallet({
+    paymentMethod: 'especes',
+    deliveryFeeFcfa: 2000,
+    courierCommissionPercent: 80,
+    walletBalanceFcfa: 200, // needs 400 (20%)
+    policy: {
+      requirePositiveWalletForCash: true,
+      minWalletBalanceFcfa: 0,
+      ownerOrangeMoneyNumber: '+223 76 00 00 00',
+    },
+  });
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.requiredPlatformShareFcfa, 400);
+
+  // Orange Money mission stays allowed even with 0 wallet balance (platform collects 100% online)
+  const omAllowed = canAcceptCashMissionWithWallet({
+    paymentMethod: 'orange_money',
+    deliveryFeeFcfa: 2000,
+    courierCommissionPercent: 80,
+    walletBalanceFcfa: 0,
+    policy: {
+      requirePositiveWalletForCash: true,
+      minWalletBalanceFcfa: 0,
+      ownerOrangeMoneyNumber: '+223 76 00 00 00',
+    },
+  });
+  assert.equal(omAllowed.allowed, true);
+});
+
 
 
 

@@ -340,7 +340,7 @@ const MainAppContent: React.FC = () => {
                     <Bike className="w-5 h-5 text-emerald-400" />
                     <h3 className="text-xs font-bold text-white uppercase tracking-wider">Espace Livreur</h3>
                     <p className="text-xs text-slate-300">
-                      Dépôt de dossier complet, validation administrative et accès aux courses disponibles (70% commission).
+                      Dépôt de dossier complet, validation administrative et accès aux courses disponibles (80% commission).
                     </p>
                   </div>
                 </div>

@@ -3,6 +3,13 @@ import { motion, AnimatePresence } from 'motion/react';
 import { useAuth } from '../../context/AuthContext';
 import { useData } from '../../context/DataContext';
 import { formatFCFA } from '../../lib/currency';
+import {
+  DEFAULT_COURIER_COMMISSION_PERCENT,
+  computeOrderCommissionSplit,
+  type CourierFinancialLedger,
+  type CourierWalletEvent,
+  type WalletPolicyConfig,
+} from '../../lib/commission';
 import { estimateBamakoDistanceAndDuration } from '../../lib/zones';
 import { ORDER_STATUS_LABELS } from '../../lib/tracking';
 import { canCourierAcceptMissions, canAccessSpace } from '../../lib/security';
@@ -37,7 +44,7 @@ import {
 import { Order } from '../../types';
 
 export const CourierPortal: React.FC = () => {
-  const { currentUser, userCourierProfile } = useAuth();
+  const { currentUser, userCourierProfile, getAuthToken } = useAuth();
   const {
     orders,
     couriers,
@@ -54,12 +61,39 @@ export const CourierPortal: React.FC = () => {
   const [isGpsSharingEnabled, setIsGpsSharingEnabled] = useState(false);
   const [gpsNotice, setGpsNotice] = useState<string | null>(null);
   const [expandedAvailableMapOrderId, setExpandedAvailableMapOrderId] = useState<string | null>(null);
+  const [walletLedger, setWalletLedger] = useState<CourierFinancialLedger | null>(null);
+  const [walletEvents, setWalletEvents] = useState<CourierWalletEvent[]>([]);
+  const [walletPolicy, setWalletPolicy] = useState<WalletPolicyConfig | null>(null);
 
   // Modal for universal 4-digit Client OTP verification
   const [otpModalOrder, setOtpModalOrder] = useState<Order | null>(null);
   const [otpInputCode, setOtpInputCode] = useState('');
   const [otpSubmitting, setOtpSubmitting] = useState(false);
   const [otpError, setOtpError] = useState<string | null>(null);
+
+  const fetchWalletSummary = React.useCallback(async () => {
+    const token = await getAuthToken();
+    if (!token) return;
+    try {
+      const res = await fetch('/api/wallet/summary', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.success) {
+        setWalletLedger(data.ledger || null);
+        setWalletEvents(Array.isArray(data.walletEvents) ? data.walletEvents : []);
+        setWalletPolicy(data.policy || null);
+      }
+    } catch {
+      // ignore transient network errors
+    }
+  }, [getAuthToken]);
+
+  React.useEffect(() => {
+    if (currentUser && canAccessSpace(currentUser.role, 'courier')) {
+      void fetchWalletSummary();
+    }
+  }, [currentUser, fetchWalletSummary]);
 
   if (!currentUser || !canAccessSpace(currentUser.role, 'courier')) {
     return (
@@ -75,7 +109,7 @@ export const CourierPortal: React.FC = () => {
     ) || userCourierProfile;
 
   const isApproved = canCourierAcceptMissions(activeCourier);
-  const commissionRate = (activeCourier?.commission_rate_percent || 70) / 100;
+  const commissionRate = (activeCourier?.commission_rate_percent || DEFAULT_COURIER_COMMISSION_PERCENT) / 100;
 
   // Live GPS position sharing for approved online couriers
   React.useEffect(() => {
@@ -207,6 +241,7 @@ export const CourierPortal: React.FC = () => {
       setActionMessage({ type: 'success', text: result.message });
       setOtpModalOrder(null);
       setOtpInputCode('');
+      void fetchWalletSummary();
     } else {
       setOtpError(result.message);
     }
@@ -485,6 +520,17 @@ export const CourierPortal: React.FC = () => {
             <div className="flex flex-wrap items-center gap-4 text-xs text-zinc-400">
               <span>
                 Part livreur : <strong className="text-white font-mono tabular-nums">{Math.round(commissionRate * 100)}%</strong>
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                Solde prépayé :{' '}
+                <strong
+                  className={`font-mono tabular-nums ${
+                    (walletLedger?.walletBalanceFcfa ?? 0) < 0 ? 'text-rose-400' : 'text-emerald-400'
+                  }`}
+                >
+                  {formatFCFA(walletLedger?.walletBalanceFcfa ?? 0)}
+                </strong>
               </span>
               <span aria-hidden="true">·</span>
               <span>
@@ -915,7 +961,7 @@ export const CourierPortal: React.FC = () => {
             transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
             className="space-y-5"
           >
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="bg-zinc-950 border border-zinc-800 p-5 rounded-3xl shadow-xl">
                 <span className="text-xs text-zinc-400 block font-medium">Total Livraisons Effectuées</span>
                 <span className="text-3xl font-black font-mono tabular-nums text-white mt-1.5 block">
@@ -931,12 +977,50 @@ export const CourierPortal: React.FC = () => {
                 </span>
               </div>
               <div className="bg-white text-zinc-950 border border-zinc-200 p-5 rounded-3xl shadow-xl">
+                <span className="text-xs text-zinc-600 block font-medium">
+                  Solde Prépayé BKO (Espèces)
+                </span>
+                <span
+                  className={`text-2xl font-mono font-black tabular-nums mt-1.5 block ${
+                    (walletLedger?.walletBalanceFcfa ?? 0) < 0 ? 'text-rose-600' : 'text-emerald-700'
+                  }`}
+                >
+                  {formatFCFA(walletLedger?.walletBalanceFcfa ?? 0)}
+                </span>
+                <span className="text-[11px] text-zinc-500 mt-1 block">
+                  Commission BKO ({100 - Math.round(commissionRate * 100)}%) déduite sur courses espèces
+                </span>
+              </div>
+              <div className="bg-white text-zinc-950 border border-zinc-200 p-5 rounded-3xl shadow-xl">
                 <span className="text-xs text-zinc-500 block font-medium">Véhicule Contrôlé</span>
                 <span className="text-base font-extrabold text-zinc-950 mt-2 block uppercase">
                   {activeCourier.vehicle_type} · <span className="font-mono">{activeCourier.vehicle_plate}</span>
                 </span>
               </div>
             </div>
+
+            {(walletPolicy?.ownerOrangeMoneyNumber || (walletLedger?.walletBalanceFcfa ?? 0) < 0) && (
+              <div className="bg-zinc-950 border border-zinc-800 text-white rounded-3xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs shadow-lg">
+                <div>
+                  <span className="font-extrabold text-sm block text-[#FF4D00]">
+                    Recharger votre Solde Prépayé BKO
+                  </span>
+                  <p className="text-zinc-300 mt-0.5">
+                    {walletPolicy?.ownerOrangeMoneyNumber
+                      ? `Envoyez votre avance par Orange Money au ${walletPolicy.ownerOrangeMoneyNumber} puis transmettez la référence à l’administrateur pour créditer votre solde.`
+                      : 'Contactez l’administrateur pour créditer votre solde prépayé (commission plateforme de 20 % sur les courses en espèces).'}
+                  </p>
+                </div>
+                {walletLedger && walletLedger.netOwedToCourierFcfa > 0 && (
+                  <div className="shrink-0 text-right font-mono tabular-nums">
+                    <span className="text-[11px] text-zinc-400 block">À recevoir (Orange Money)</span>
+                    <span className="text-sm font-black text-emerald-400">
+                      {formatFCFA(walletLedger.netOwedToCourierFcfa)}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="flex items-center justify-between px-1">
               <h3 className="text-sm font-extrabold uppercase tracking-wider text-white flex items-center gap-2">
@@ -953,32 +1037,62 @@ export const CourierPortal: React.FC = () => {
               </div>
             ) : (
               <div className="space-y-2.5">
-                {completedMissions.map((ord) => (
-                  <div
-                    key={ord.id}
-                    className="bg-white text-zinc-950 border border-zinc-200 rounded-2xl p-4 flex items-center justify-between gap-3 text-xs shadow-sm"
-                  >
-                    <div className="min-w-0">
-                      <span className="font-mono font-black text-[#FF4D00]">{ord.tracking_number}</span>
-                      <p className="text-zinc-800 font-semibold mt-0.5 truncate">
-                        {ord.pickup_quartier} → {ord.delivery_quartier} ·{' '}
-                        <span className="text-zinc-500 uppercase font-normal">
-                          {ord.payment_method.replace('_', ' ')}
+                {completedMissions.map((ord) => {
+                  const split = computeOrderCommissionSplit(
+                    ord.delivery_fee_fcfa,
+                    activeCourier.commission_rate_percent || DEFAULT_COURIER_COMMISSION_PERCENT
+                  );
+                  return (
+                    <div
+                      key={ord.id}
+                      className="bg-white text-zinc-950 border border-zinc-200 rounded-2xl p-4 flex items-center justify-between gap-3 text-xs shadow-sm"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-mono font-black text-[#FF4D00]">{ord.tracking_number}</span>
+                        <p className="text-zinc-800 font-semibold mt-0.5 truncate">
+                          {ord.pickup_quartier} → {ord.delivery_quartier} ·{' '}
+                          <span className="text-zinc-500 uppercase font-normal">
+                            {ord.payment_method.replace('_', ' ')}
+                          </span>
+                        </p>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <span className="font-mono font-black text-sm text-emerald-700 tabular-nums">
+                          +{formatFCFA(split.courierShareFcfa)}
                         </span>
-                      </p>
+                        <span className="text-[11px] font-mono tabular-nums text-zinc-500 block mt-0.5">
+                          Part BKO ({split.platformRatePercent}%) : {formatFCFA(split.platformShareFcfa)}
+                        </span>
+                      </div>
                     </div>
-                    <div className="text-right shrink-0">
-                      <span className="font-mono font-black text-sm text-emerald-700 tabular-nums">
-                        +{formatFCFA(Math.round(ord.delivery_fee_fcfa * commissionRate))}
-                      </span>
-                      <span className="text-[11px] font-mono tabular-nums text-zinc-500 block mt-0.5">
-                        {ord.delivered_at
-                          ? new Date(ord.delivered_at).toLocaleDateString('fr-FR')
-                          : 'Livrée'}
+                  );
+                })}
+              </div>
+            )}
+
+            {walletEvents.length > 0 && (
+              <div className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl p-5 space-y-2.5 shadow-sm">
+                <h4 className="text-xs font-extrabold uppercase tracking-wider text-zinc-600">
+                  Mouvements de votre Solde ({walletEvents.length})
+                </h4>
+                <div className="divide-y divide-zinc-100">
+                  {walletEvents.slice(0, 10).map((ev) => (
+                    <div key={ev.id} className="py-2 flex items-center justify-between gap-3 text-xs">
+                      <div className="min-w-0">
+                        <span className="font-bold text-zinc-900">
+                          {ev.event_type === 'wallet_topup' ? 'Recharge validée' : 'Reversement reçu'}
+                        </span>
+                        <p className="text-[11px] text-zinc-500 truncate">
+                          {ev.note}
+                          {ev.reference ? ` · Réf: ${ev.reference}` : ''}
+                        </p>
+                      </div>
+                      <span className="font-mono tabular-nums font-black text-emerald-700 shrink-0">
+                        +{formatFCFA(ev.amount_fcfa)}
                       </span>
                     </div>
-                  </div>
-                ))}
+                  ))}
+                </div>
               </div>
             )}
           </motion.div>

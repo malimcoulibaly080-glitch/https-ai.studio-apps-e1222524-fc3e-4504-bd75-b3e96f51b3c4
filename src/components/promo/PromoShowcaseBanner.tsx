@@ -71,9 +71,9 @@ const PROMO_SLIDES: PromoCampaignSlide[] = [
   {
     id: 'courier-fleet',
     tag: 'Flotte BKO-Livraison',
-    title: 'Devenez Livreur Agréé — 70 % de Commission',
+    title: 'Devenez Livreur Agréé — 80 % de Commission',
     description:
-      'Roulez en moto, tricycle, voiture ou camionnette à Bamako et percevez 70 % du tarif sur chaque livraison validée.',
+      'Roulez en moto, tricycle, voiture ou camionnette à Bamako et percevez 80 % du tarif sur chaque livraison validée.',
     highlight: 'Motos · Tricycles · Utilitaires',
     ctaLabel: 'Postuler comme livreur',
     ctaAction: 'signup_courier',
@@ -259,7 +259,7 @@ export const PromoShowcaseBanner: React.FC<PromoShowcaseBannerProps> = ({
               <div className="rounded-xl bg-slate-50 border border-slate-200 px-2 py-2">
                 <div className="text-[10px] font-bold uppercase text-slate-500">Partenaire</div>
                 <div className="text-xs sm:text-sm font-extrabold text-slate-800 tabular-nums">
-                  70 % Course
+                  80 % Course
                 </div>
               </div>
             </div>

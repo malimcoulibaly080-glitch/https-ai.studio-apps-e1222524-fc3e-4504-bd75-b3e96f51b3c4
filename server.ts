@@ -82,6 +82,16 @@ import {
   sanitizeCourierProfilePhoto,
   validateCourierUploadPayload,
 } from './src/lib/mediaValidation.ts';
+import {
+  DEFAULT_COURIER_COMMISSION_PERCENT,
+  canAcceptCashMissionWithWallet,
+  clampCourierCommissionPercent,
+  computeCourierFinancialLedger,
+  computePlatformRevenueSummary,
+  sanitizeMaliOrangeMoneyNumber,
+  type CourierWalletEvent,
+  type WalletPolicyConfig,
+} from './src/lib/commission.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -755,6 +765,12 @@ const serverOrders = new Map<string, ServerOrder>();
 const serverCouriers = new Map<string, ServerCourier>();
 const serverPayments = new Map<string, ServerPayment>();
 const serverAuditLogs: ServerAuditLog[] = [];
+const serverWalletEvents: CourierWalletEvent[] = [];
+let serverWalletPolicy: WalletPolicyConfig = {
+  requirePositiveWalletForCash: false,
+  minWalletBalanceFcfa: 0,
+  ownerOrangeMoneyNumber: sanitizeMaliOrangeMoneyNumber(process.env.OWNER_ORANGE_MONEY_NUMBER || ''),
+};
 export interface ServerSmsDispatchLog {
   id: string;
   provider: string;
@@ -3065,7 +3081,7 @@ app.post('/api/auth/register-courier', async (req: Request, res: Response) => {
     status: 'en_attente',
     is_active: false,
     is_online: false,
-    commission_rate_percent: 70,
+    commission_rate_percent: DEFAULT_COURIER_COMMISSION_PERCENT,
     total_deliveries: 0,
     total_earnings_fcfa: 0,
     created_at: now,
@@ -3264,7 +3280,7 @@ app.post('/api/auth/register-courier-application', async (req: Request, res: Res
       status: 'en_attente',
       is_active: false,
       is_online: false,
-      commission_rate_percent: 70,
+      commission_rate_percent: DEFAULT_COURIER_COMMISSION_PERCENT,
       total_deliveries: 0,
       total_earnings_fcfa: 0,
     };
@@ -3781,7 +3797,7 @@ app.post('/api/auth/supabase-register-courier', async (req: Request, res: Respon
       status: 'en_attente',
       is_active: false,
       is_online: false,
-      commission_rate_percent: 70,
+      commission_rate_percent: DEFAULT_COURIER_COMMISSION_PERCENT,
       total_deliveries: 0,
       total_earnings_fcfa: 0,
     };
@@ -5906,6 +5922,47 @@ app.post('/api/orders/accept-mission', async (req: Request, res: Response) => {
 
   if (authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin()) {
     const supabaseAdmin = createAdminClient();
+    const walletState = await loadWalletDataForServer('supabase');
+    if (walletState.policy.requirePositiveWalletForCash) {
+      const [{ data: ordRow }, { data: courRow }] = await Promise.all([
+        supabaseAdmin
+          .from('orders')
+          .select('id, payment_method, delivery_fee_fcfa')
+          .eq('id', orderId)
+          .maybeSingle(),
+        supabaseAdmin
+          .from('couriers')
+          .select('id, full_name, phone, status, commission_rate_percent')
+          .eq('id', effectiveCourierId)
+          .maybeSingle(),
+      ]);
+      if (ordRow && courRow) {
+        const ledger = computeCourierFinancialLedger({
+          courier: courRow as any,
+          orders: walletState.orders,
+          walletEvents: walletState.events,
+          payments: walletState.payments,
+        });
+        const gate = canAcceptCashMissionWithWallet({
+          paymentMethod: String(ordRow.payment_method || ''),
+          deliveryFeeFcfa: Number(ordRow.delivery_fee_fcfa || 0),
+          courierCommissionPercent: Number(courRow.commission_rate_percent || DEFAULT_COURIER_COMMISSION_PERCENT),
+          walletBalanceFcfa: ledger.walletBalanceFcfa,
+          policy: walletState.policy,
+        });
+        if (!gate.allowed) {
+          res.status(403).json({
+            success: false,
+            error_code: 'INSUFFICIENT_WALLET_BALANCE',
+            message: gate.reason,
+            walletBalanceFcfa: ledger.walletBalanceFcfa,
+            requiredPlatformShareFcfa: gate.requiredPlatformShareFcfa,
+          });
+          return;
+        }
+      }
+    }
+
     const { data: rpcRes, error: rpcErr } = await supabaseAdmin.rpc('accept_order_mission', {
       p_order_id: orderId,
       p_courier_id: effectiveCourierId,
@@ -5986,6 +6043,33 @@ app.post('/api/orders/accept-mission', async (req: Request, res: Response) => {
       message: 'Cette commande n’est plus disponible pour acceptation.',
     });
     return;
+  }
+
+  if (serverWalletPolicy.requirePositiveWalletForCash) {
+    const localState = await loadWalletDataForServer('local');
+    const localLedger = computeCourierFinancialLedger({
+      courier: registeredCourier as any,
+      orders: localState.orders,
+      walletEvents: localState.events,
+      payments: localState.payments,
+    });
+    const gate = canAcceptCashMissionWithWallet({
+      paymentMethod: existingOrder.payment_method,
+      deliveryFeeFcfa: existingOrder.delivery_fee_fcfa,
+      courierCommissionPercent: registeredCourier.commission_rate_percent || DEFAULT_COURIER_COMMISSION_PERCENT,
+      walletBalanceFcfa: localLedger.walletBalanceFcfa,
+      policy: localState.policy,
+    });
+    if (!gate.allowed) {
+      res.status(403).json({
+        success: false,
+        error_code: 'INSUFFICIENT_WALLET_BALANCE',
+        message: gate.reason,
+        walletBalanceFcfa: localLedger.walletBalanceFcfa,
+        requiredPlatformShareFcfa: gate.requiredPlatformShareFcfa,
+      });
+      return;
+    }
   }
 
   const now = new Date().toISOString();
@@ -6288,7 +6372,10 @@ async function handleOtpDeliveryConfirmation(req: Request, res: Response) {
   });
 
   const courier = serverCouriers.get(courierId);
-  const earnings = Math.round(order.delivery_fee_fcfa * ((courier?.commission_rate_percent || 70) / 100));
+  const earnings = Math.round(
+    order.delivery_fee_fcfa *
+      ((courier?.commission_rate_percent || DEFAULT_COURIER_COMMISSION_PERCENT) / 100)
+  );
   if (courier) {
     courier.total_deliveries += 1;
     courier.total_earnings_fcfa += earnings;
@@ -6510,12 +6597,21 @@ app.post('/api/payments/create-invoice', async (req: Request, res: Response) => 
 
   const paydunyaCfg = resolvePayDunyaConfig(process.env);
   if (!paydunyaCfg.configured) {
+    const walletState = await loadWalletDataForServer(
+      authCheck.user.authSource === 'supabase' ? 'supabase' : 'local'
+    );
+    const receiverNumber = walletState.policy.ownerOrangeMoneyNumber;
     res.status(200).json({
       success: true,
       configured: false,
       provider: 'direct',
-      message: 'Passerelle PayDunya non configurée côté serveur. Réglez par transfert Orange Money direct.',
-      instructions: 'Indiquez la référence de transaction à l’administrateur ou au livreur.',
+      ownerOrangeMoneyNumber: receiverNumber || undefined,
+      message: receiverNumber
+        ? `Transfert Orange Money direct vers ${receiverNumber} (Réf : ${orderRecord.tracking_number}).`
+        : 'Passerelle PayDunya non configurée côté serveur. Réglez par transfert Orange Money direct.',
+      instructions: receiverNumber
+        ? `Envoyez ${Number(orderRecord.delivery_fee_fcfa || 0).toLocaleString('fr-FR')} FCFA au ${receiverNumber} avec la référence ${orderRecord.tracking_number}.`
+        : 'Indiquez la référence de transaction à l’administrateur ou au livreur.',
     });
     return;
   }
@@ -6665,6 +6761,418 @@ app.post('/api/payments/paydunya/ipn', async (req: Request, res: Response) => {
   }
 
   res.status(200).json({ success: true });
+});
+
+async function loadWalletDataForServer(source: 'supabase' | 'local'): Promise<{
+  couriers: any[];
+  orders: any[];
+  payments: any[];
+  events: CourierWalletEvent[];
+  policy: WalletPolicyConfig;
+}> {
+  const defaultPolicy: WalletPolicyConfig = {
+    requirePositiveWalletForCash: false,
+    minWalletBalanceFcfa: 0,
+    ownerOrangeMoneyNumber: sanitizeMaliOrangeMoneyNumber(process.env.OWNER_ORANGE_MONEY_NUMBER || ''),
+  };
+
+  if (source === 'supabase' && hasSupabaseServerAdmin()) {
+    const supabaseAdmin = createAdminClient();
+    const [{ data: couriersData }, { data: ordersData }, { data: paymentsData }, { data: eventsData }] =
+      await Promise.all([
+        supabaseAdmin
+          .from('couriers')
+          .select('id, user_id, full_name, phone, status, commission_rate_percent, total_deliveries, total_earnings_fcfa')
+          .order('created_at', { ascending: false })
+          .limit(500),
+        supabaseAdmin
+          .from('orders')
+          .select('id, tracking_number, courier_id, delivery_fee_fcfa, payment_method, payment_status, status, delivered_at, created_at')
+          .eq('status', 'livree')
+          .order('created_at', { ascending: false })
+          .limit(1000),
+        supabaseAdmin
+          .from('payments')
+          .select('id, order_id, order_tracking, amount_fcfa, method, status, reconciled_by_admin, created_at')
+          .order('created_at', { ascending: false })
+          .limit(1000),
+        supabaseAdmin
+          .from('payment_events')
+          .select('id, provider, event_type, provider_token, raw_payload, created_at')
+          .eq('provider', 'courier_wallet')
+          .order('created_at', { ascending: false })
+          .limit(500),
+      ]);
+
+    const parsedEvents: CourierWalletEvent[] = [];
+    let resolvedPolicy: WalletPolicyConfig = { ...defaultPolicy };
+    let policyFound = false;
+
+    for (const row of eventsData || []) {
+      const raw = (row as any).raw_payload || {};
+      if (row.event_type === 'wallet_policy' && !policyFound) {
+        policyFound = true;
+        resolvedPolicy = {
+          requirePositiveWalletForCash: Boolean(raw.requirePositiveWalletForCash),
+          minWalletBalanceFcfa: Number.isFinite(Number(raw.minWalletBalanceFcfa))
+            ? Math.round(Number(raw.minWalletBalanceFcfa))
+            : 0,
+          ownerOrangeMoneyNumber:
+            sanitizeMaliOrangeMoneyNumber(raw.ownerOrangeMoneyNumber) ||
+            defaultPolicy.ownerOrangeMoneyNumber,
+          updatedAt: row.created_at,
+        };
+        continue;
+      }
+      if (
+        row.event_type === 'wallet_topup' ||
+        row.event_type === 'courier_payout' ||
+        row.event_type === 'cash_commission_settlement'
+      ) {
+        parsedEvents.push({
+          id: row.id,
+          courier_id: raw.courier_id || row.provider_token || undefined,
+          courier_name: raw.courier_name || undefined,
+          event_type: row.event_type as any,
+          amount_fcfa: Math.max(0, Math.round(Number(raw.amount_fcfa) || 0)),
+          reference: raw.reference || undefined,
+          method: raw.method || 'orange_money',
+          note: raw.note || undefined,
+          created_by: raw.created_by || undefined,
+          created_at: row.created_at,
+        });
+      }
+    }
+
+    return {
+      couriers: couriersData || [],
+      orders: ordersData || [],
+      payments: paymentsData || [],
+      events: parsedEvents,
+      policy: resolvedPolicy,
+    };
+  }
+
+  return {
+    couriers: Array.from(serverCouriers.values()),
+    orders: Array.from(serverOrders.values()),
+    payments: Array.from(serverPayments.values()),
+    events: [...serverWalletEvents].sort((a, b) => b.created_at.localeCompare(a.created_at)),
+    policy: { ...serverWalletPolicy },
+  };
+}
+
+async function persistWalletEventForServer(
+  source: 'supabase' | 'local',
+  event: CourierWalletEvent,
+  extraPolicyPayload?: WalletPolicyConfig
+): Promise<void> {
+  if (source === 'supabase' && hasSupabaseServerAdmin()) {
+    const supabaseAdmin = createAdminClient();
+    const rawPayload = extraPolicyPayload
+      ? {
+          requirePositiveWalletForCash: extraPolicyPayload.requirePositiveWalletForCash,
+          minWalletBalanceFcfa: extraPolicyPayload.minWalletBalanceFcfa,
+          ownerOrangeMoneyNumber: extraPolicyPayload.ownerOrangeMoneyNumber,
+          created_by: event.created_by,
+        }
+      : {
+          courier_id: event.courier_id,
+          courier_name: event.courier_name,
+          amount_fcfa: event.amount_fcfa,
+          reference: event.reference,
+          method: event.method,
+          note: event.note,
+          created_by: event.created_by,
+        };
+
+    const { error } = await supabaseAdmin.from('payment_events').insert([
+      {
+        id: event.id,
+        provider: 'courier_wallet',
+        event_type: event.event_type,
+        provider_token: event.courier_id || 'policy',
+        raw_payload: rawPayload,
+        verified: true,
+        processed: true,
+        created_at: event.created_at,
+      },
+    ]);
+    if (error) {
+      throw new Error(error.message || 'Impossible d’enregistrer l’opération portefeuille.');
+    }
+    return;
+  }
+
+  if (extraPolicyPayload) {
+    serverWalletPolicy = { ...extraPolicyPayload, updatedAt: event.created_at };
+  } else {
+    serverWalletEvents.unshift(event);
+  }
+}
+
+app.get('/api/wallet/summary', async (req: Request, res: Response) => {
+  const authCheck = await authenticateRequest(req);
+  if (!authCheck.user) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+
+  if (!['admin', 'comptable', 'livreur'].includes(authCheck.user.role)) {
+    res.status(403).json({
+      success: false,
+      error: 'Accès refusé : réservé aux administrateurs, comptables et livreurs.',
+    });
+    return;
+  }
+
+  const source = authCheck.user.authSource === 'supabase' ? 'supabase' : 'local';
+  const walletState = await loadWalletDataForServer(source);
+  const paydunyaCfg = resolvePayDunyaConfig(process.env);
+  const computed = computePlatformRevenueSummary({
+    couriers: walletState.couriers,
+    orders: walletState.orders,
+    walletEvents: walletState.events,
+    payments: walletState.payments,
+  });
+
+  if (authCheck.user.role === 'livreur') {
+    const myCourier =
+      walletState.couriers.find(
+        (c) => c.id === authCheck.user?.courierId || c.user_id === authCheck.user?.id
+      ) || null;
+    const myLedger = myCourier
+      ? computed.ledgers.find((l) => l.courierId === myCourier.id) || null
+      : null;
+    const myEvents = myCourier
+      ? walletState.events.filter((e) => e.courier_id === myCourier.id).slice(0, 50)
+      : [];
+
+    res.status(200).json({
+      success: true,
+      role: 'livreur',
+      ledger: myLedger,
+      walletEvents: myEvents,
+      policy: walletState.policy,
+      paydunyaConfigured: paydunyaCfg.configured,
+    });
+    return;
+  }
+
+  res.status(200).json({
+    success: true,
+    role: authCheck.user.role,
+    platformSummary: computed.summary,
+    courierLedgers: computed.ledgers,
+    walletEvents: walletState.events.slice(0, 100),
+    policy: walletState.policy,
+    paydunyaConfigured: paydunyaCfg.configured,
+    paydunyaMode: paydunyaCfg.mode,
+  });
+});
+
+app.post('/api/admin/courier-wallet/topup', async (req: Request, res: Response) => {
+  const authCheck = await authenticateRequest(req);
+  if (!authCheck.user) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+  if (!['admin', 'comptable'].includes(authCheck.user.role)) {
+    res.status(403).json({ success: false, error: 'Accès refusé : administrateur ou comptable requis.' });
+    return;
+  }
+
+  const { courierId, amountFcfa, reference, method, note } = req.body || {};
+  const parsedAmount = Math.round(Number(amountFcfa));
+  if (!courierId || !Number.isFinite(parsedAmount) || parsedAmount < 100 || parsedAmount > 5_000_000) {
+    res.status(400).json({
+      success: false,
+      error: 'Montant invalide (minimum 100 FCFA, maximum 5 000 000 FCFA).',
+    });
+    return;
+  }
+
+  const source = authCheck.user.authSource === 'supabase' ? 'supabase' : 'local';
+  const walletState = await loadWalletDataForServer(source);
+  const courier = walletState.couriers.find((c) => c.id === courierId);
+  if (!courier) {
+    res.status(404).json({ success: false, error: 'Livreur introuvable.' });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const safeRef = sanitizeText(String(reference || ''), 80);
+  const safeNote = sanitizeText(String(note || ''), 200);
+  const safeMethod = method === 'especes' ? 'especes' : 'orange_money';
+
+  const event: CourierWalletEvent = {
+    id: crypto.randomUUID(),
+    courier_id: courier.id,
+    courier_name: courier.full_name,
+    event_type: 'wallet_topup',
+    amount_fcfa: parsedAmount,
+    reference: safeRef || undefined,
+    method: safeMethod,
+    note: safeNote || `Recharge prépayée validée (${safeMethod === 'orange_money' ? 'Orange Money' : 'Espèces'})`,
+    created_by: authCheck.user.email || authCheck.user.id,
+    created_at: now,
+  };
+
+  try {
+    await persistWalletEventForServer(source, event);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Erreur lors de l’enregistrement.' });
+    return;
+  }
+
+  recordServerAudit({
+    user_id: authCheck.user.id,
+    user_email: authCheck.user.email,
+    user_role: authCheck.user.role,
+    action: 'COURIER_WALLET_TOPUP',
+    entity_type: 'payment',
+    entity_id: courier.id,
+    details: `Recharge solde livreur ${courier.full_name} : +${parsedAmount} FCFA (${safeMethod}${safeRef ? `, réf ${safeRef}` : ''})`,
+  });
+
+  if (source === 'supabase' && hasSupabaseServerAdmin() && courier.user_id) {
+    const supabaseAdmin = createAdminClient();
+    await supabaseAdmin.from('notifications').insert([
+      {
+        id: crypto.randomUUID(),
+        user_id: courier.user_id,
+        notification_type: 'paiement_recu',
+        type: 'paiement_recu',
+        title: `Recharge de solde +${parsedAmount.toLocaleString('fr-FR')} FCFA`,
+        body: `Votre solde prépayé BKO-Livraison a été crédité de ${parsedAmount.toLocaleString('fr-FR')} FCFA${safeRef ? ` (Réf: ${safeRef})` : ''}.`,
+        message: `Votre solde prépayé BKO-Livraison a été crédité de ${parsedAmount.toLocaleString('fr-FR')} FCFA.`,
+        read: false,
+        created_at: now,
+      },
+    ]);
+  }
+
+  res.status(200).json({ success: true, event });
+});
+
+app.post('/api/admin/courier-wallet/payout', async (req: Request, res: Response) => {
+  const authCheck = await authenticateRequest(req);
+  if (!authCheck.user) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+  if (!['admin', 'comptable'].includes(authCheck.user.role)) {
+    res.status(403).json({ success: false, error: 'Accès refusé : administrateur ou comptable requis.' });
+    return;
+  }
+
+  const { courierId, amountFcfa, reference, note } = req.body || {};
+  const parsedAmount = Math.round(Number(amountFcfa));
+  if (!courierId || !Number.isFinite(parsedAmount) || parsedAmount < 100 || parsedAmount > 5_000_000) {
+    res.status(400).json({
+      success: false,
+      error: 'Montant invalide (minimum 100 FCFA, maximum 5 000 000 FCFA).',
+    });
+    return;
+  }
+
+  const source = authCheck.user.authSource === 'supabase' ? 'supabase' : 'local';
+  const walletState = await loadWalletDataForServer(source);
+  const courier = walletState.couriers.find((c) => c.id === courierId);
+  if (!courier) {
+    res.status(404).json({ success: false, error: 'Livreur introuvable.' });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const safeRef = sanitizeText(String(reference || ''), 80);
+  const safeNote = sanitizeText(String(note || ''), 200);
+
+  const event: CourierWalletEvent = {
+    id: crypto.randomUUID(),
+    courier_id: courier.id,
+    courier_name: courier.full_name,
+    event_type: 'courier_payout',
+    amount_fcfa: parsedAmount,
+    reference: safeRef || undefined,
+    method: 'orange_money',
+    note: safeNote || 'Reversement part livreur (courses Orange Money)',
+    created_by: authCheck.user.email || authCheck.user.id,
+    created_at: now,
+  };
+
+  try {
+    await persistWalletEventForServer(source, event);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Erreur lors de l’enregistrement.' });
+    return;
+  }
+
+  recordServerAudit({
+    user_id: authCheck.user.id,
+    user_email: authCheck.user.email,
+    user_role: authCheck.user.role,
+    action: 'COURIER_ORANGE_MONEY_PAYOUT',
+    entity_type: 'payment',
+    entity_id: courier.id,
+    details: `Reversement Orange Money à ${courier.full_name} : ${parsedAmount} FCFA${safeRef ? ` (réf ${safeRef})` : ''}`,
+  });
+
+  res.status(200).json({ success: true, event });
+});
+
+app.post('/api/admin/wallet-policy', async (req: Request, res: Response) => {
+  const authCheck = await authenticateRequest(req);
+  if (!authCheck.user) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+  if (authCheck.user.role !== 'admin') {
+    res.status(403).json({ success: false, error: 'Accès refusé : administrateur requis.' });
+    return;
+  }
+
+  const { requirePositiveWalletForCash, minWalletBalanceFcfa, ownerOrangeMoneyNumber } = req.body || {};
+  const minBal = Number.isFinite(Number(minWalletBalanceFcfa))
+    ? Math.max(-50_000, Math.min(100_000, Math.round(Number(minWalletBalanceFcfa))))
+    : 0;
+  const safeOm = sanitizeMaliOrangeMoneyNumber(ownerOrangeMoneyNumber);
+  const now = new Date().toISOString();
+
+  const policy: WalletPolicyConfig = {
+    requirePositiveWalletForCash: Boolean(requirePositiveWalletForCash),
+    minWalletBalanceFcfa: minBal,
+    ownerOrangeMoneyNumber: safeOm,
+    updatedAt: now,
+  };
+
+  const source = authCheck.user.authSource === 'supabase' ? 'supabase' : 'local';
+  const event: CourierWalletEvent = {
+    id: crypto.randomUUID(),
+    courier_id: 'policy',
+    event_type: 'wallet_policy',
+    amount_fcfa: 0,
+    created_by: authCheck.user.email || authCheck.user.id,
+    created_at: now,
+  };
+
+  try {
+    await persistWalletEventForServer(source, event, policy);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Erreur de sauvegarde.' });
+    return;
+  }
+
+  recordServerAudit({
+    user_id: authCheck.user.id,
+    user_email: authCheck.user.email,
+    user_role: 'admin',
+    action: 'WALLET_POLICY_UPDATED',
+    entity_type: 'system',
+    details: `Règle portefeuille 20% : blocage espèces=${policy.requirePositiveWalletForCash}, min=${policy.minWalletBalanceFcfa} FCFA`,
+  });
+
+  res.status(200).json({ success: true, policy });
 });
 
 app.post('/api/admin/pricing', async (req: Request, res: Response) => {

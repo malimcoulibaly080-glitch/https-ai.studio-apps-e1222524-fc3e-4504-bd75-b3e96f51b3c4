@@ -532,7 +532,7 @@ test('E2E HTTP Lifecycle & Security Hardening Tests (Auth, RBAC, RLS isolation, 
     );
     assert.equal(validOtp.status, 200);
     assert.equal(validOtp.data.order.status, 'livree');
-    const expectedEarnings = winnerId === courier1Id ? 1500 : 1400; // 75% (courier1) or 70% (courier2) of 2000 FCFA
+    const expectedEarnings = winnerId === courier1Id ? 1500 : 1600; // 75% (courier1) or 80% (courier2 default) of 2000 FCFA
     assert.equal(validOtp.data.courierEarningsFcfa, expectedEarnings);
 
     // 13. Vérification historique & suivi public sanitizé
@@ -1310,6 +1310,119 @@ test('E2E HTTP Lifecycle & Security Hardening Tests (Auth, RBAC, RLS isolation, 
       else process.env.ZOMLOA_WEBHOOK_SECRET = prevZomSecret2;
       await new Promise<void>((resolve) => zomV1Server.close(() => resolve()));
     }
+
+    // 25. Portefeuille Prépayé Livreur & Commission Plateforme (20 % / 80 %) + Blocage Espèces
+    const walletUnauth = await get('/api/wallet/summary');
+    assert.equal(walletUnauth.status, 401);
+
+    const walletClientForbidden = await get('/api/wallet/summary', clientToken);
+    assert.equal(walletClientForbidden.status, 403);
+
+    const policyNonAdminForbidden = await post(
+      '/api/admin/wallet-policy',
+      { requirePositiveWalletForCash: true, minWalletBalanceFcfa: 0, ownerOrangeMoneyNumber: '+223 76 11 22 33' },
+      c2Token
+    );
+    assert.equal(policyNonAdminForbidden.status, 403);
+
+    const policySave = await post(
+      '/api/admin/wallet-policy',
+      { requirePositiveWalletForCash: true, minWalletBalanceFcfa: 0, ownerOrangeMoneyNumber: '+223 76 11 22 33' },
+      adminToken
+    );
+    assert.equal(policySave.status, 200);
+    assert.equal(policySave.data.policy.requirePositiveWalletForCash, true);
+    assert.equal(policySave.data.policy.ownerOrangeMoneyNumber, '+223 76 11 22 33');
+
+    // Ré-approuver courier2 (mis en info_requise à l'étape 17) avec le taux par défaut 80 %
+    const reapprove2 = await post(
+      '/api/auth/courier-status',
+      { courierId: courier2Id, status: 'approuve', commissionRatePercent: 80 },
+      adminToken
+    );
+    assert.equal(reapprove2.status, 200);
+    assert.equal(reapprove2.data.courier.status, 'approuve');
+    assert.equal(reapprove2.data.courier.commission_rate_percent, 80);
+
+    // Créer une commande en espèces (2 000 FCFA -> 20% = 400 FCFA commission plateforme pour courier2 à 80%)
+    const cashOrderRes = await post(
+      '/api/orders/create',
+      {
+        pickup_commune: 'Commune IV',
+        pickup_quartier: 'ACI 2000',
+        pickup_address: 'Rue 300',
+        pickup_contact_name: 'Client Cash',
+        pickup_contact_phone: '+22376999900',
+        delivery_commune: 'Commune V',
+        delivery_quartier: 'Badalabougou',
+        delivery_address: 'Rue 200',
+        delivery_contact_name: 'Dest Cash',
+        delivery_contact_phone: '+22376888800',
+        parcel_description: 'Test commission 20%',
+        delivery_fee_fcfa: 2000,
+        payment_method: 'especes',
+      },
+      clientToken
+    );
+    assert.equal(cashOrderRes.status, 201);
+    const cashOrder = cashOrderRes.data.order;
+
+    // Courier2 a un solde <= 0 -> bloqué pour les courses espèces (403 INSUFFICIENT_WALLET_BALANCE)
+    const blockedCashAccept = await post(
+      '/api/orders/accept-mission',
+      { orderId: cashOrder.id, courierId: courier2Id },
+      c2Token
+    );
+    assert.equal(blockedCashAccept.status, 403);
+    assert.equal(blockedCashAccept.data.error_code, 'INSUFFICIENT_WALLET_BALANCE');
+
+    // L'administrateur crédite +5 000 FCFA au solde de courier2 -> il peut accepter et livrer
+    const topupRes = await post(
+      '/api/admin/courier-wallet/topup',
+      { courierId: courier2Id, amountFcfa: 5000, reference: 'OM-RECHARGE-E2E-01', method: 'orange_money' },
+      adminToken
+    );
+    assert.equal(topupRes.status, 200);
+
+    const allowedCashAccept = await post(
+      '/api/orders/accept-mission',
+      { orderId: cashOrder.id, courierId: courier2Id },
+      c2Token
+    );
+    assert.equal(allowedCashAccept.status, 200);
+
+    const cashPickupRes = await post(
+      '/api/orders/update-status',
+      { orderId: cashOrder.id, courierId: courier2Id, newStatus: 'recuperation_effectuee' },
+      c2Token
+    );
+    assert.equal(cashPickupRes.status, 200);
+    const cashTransitRes = await post(
+      '/api/orders/update-status',
+      { orderId: cashOrder.id, courierId: courier2Id, newStatus: 'en_livraison' },
+      c2Token
+    );
+    assert.equal(cashTransitRes.status, 200);
+    const cashOtpRes = await post(
+      '/api/orders/confirm-delivery-otp',
+      { orderId: cashOrder.id, courierId: courier2Id, otpCode: cashOrder.otp_code },
+      c2Token
+    );
+    assert.equal(cashOtpRes.status, 200);
+    assert.equal(cashOtpRes.data.courierEarningsFcfa, 1600);
+
+    const c2WalletSummary = await get('/api/wallet/summary', c2Token);
+    assert.equal(c2WalletSummary.status, 200);
+    assert.equal(c2WalletSummary.data.role, 'livreur');
+    assert.equal(c2WalletSummary.data.policy.ownerOrangeMoneyNumber, '+223 76 11 22 33');
+    // 5000 topup - 20% of 2000 (400) = 4600 (or 4600 minus 400 if c2 also delivered earlier order)
+    assert.ok(c2WalletSummary.data.ledger.walletBalanceFcfa <= 4600);
+    assert.ok(c2WalletSummary.data.ledger.walletTopupsFcfa === 5000);
+
+    const adminWalletSummary = await get('/api/wallet/summary', adminToken);
+    assert.equal(adminWalletSummary.status, 200);
+    assert.ok(adminWalletSummary.data.platformSummary.platformCommissionTotalFcfa >= 400);
+    assert.ok(adminWalletSummary.data.platformSummary.totalTopupsReceivedFcfa >= 5000);
   } finally {
     if (prevSmsWebhookUrl === undefined) {
       delete process.env.SMS_WEBHOOK_URL;

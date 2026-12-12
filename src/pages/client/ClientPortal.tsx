@@ -131,6 +131,13 @@ export const ClientPortal: React.FC = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [orderCreatedBanner, setOrderCreatedBanner] = useState<Order | null>(null);
+  const [paymentPrompt, setPaymentPrompt] = useState<{
+    orderId: string;
+    trackingNumber: string;
+    checkoutUrl?: string;
+    instructions?: string;
+    loading?: boolean;
+  } | null>(null);
 
   // Address creation state
   const [isAddingAddress, setIsAddingAddress] = useState(false);
@@ -344,6 +351,11 @@ export const ClientPortal: React.FC = () => {
       });
 
       setOrderCreatedBanner(created);
+      if (created.payment_method === 'orange_money') {
+        void handleInitiateOrangeMoneyPayment(created.id, created.tracking_number);
+      } else {
+        setPaymentPrompt(null);
+      }
 
       setParcelDesc('');
       setDeliveryName('');
@@ -356,6 +368,46 @@ export const ClientPortal: React.FC = () => {
       setFormError(`Erreur lors de la création de la commande : ${err.message}`);
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const handleInitiateOrangeMoneyPayment = async (orderId: string, trackingNumber: string) => {
+    const token = await getAuthToken();
+    if (!token) return;
+    setPaymentPrompt({ orderId, trackingNumber, loading: true });
+    try {
+      const res = await fetch('/api/payments/create-invoice', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ orderId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.success) {
+        setPaymentPrompt({
+          orderId,
+          trackingNumber,
+          checkoutUrl: data.checkoutUrl || undefined,
+          instructions: data.instructions || data.message || undefined,
+          loading: false,
+        });
+      } else {
+        setPaymentPrompt({
+          orderId,
+          trackingNumber,
+          instructions: data?.error || 'Impossible d’initialiser le paiement Orange Money.',
+          loading: false,
+        });
+      }
+    } catch {
+      setPaymentPrompt({
+        orderId,
+        trackingNumber,
+        instructions: 'Erreur réseau lors de l’initialisation du paiement.',
+        loading: false,
+      });
     }
   };
 
@@ -540,6 +592,27 @@ export const ClientPortal: React.FC = () => {
                   {orderCreatedBanner.otp_code || orderCreatedBanner.confirmation_code}
                 </strong>
               </p>
+              {orderCreatedBanner.payment_method === 'orange_money' &&
+                paymentPrompt?.orderId === orderCreatedBanner.id && (
+                  <div className="mt-2 pt-2 border-t border-zinc-800 flex flex-wrap items-center gap-2">
+                    {paymentPrompt.checkoutUrl ? (
+                      <a
+                        href={paymentPrompt.checkoutUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#FF4D00] hover:bg-orange-500 text-white font-bold rounded-lg text-xs transition"
+                      >
+                        Payer via Orange Money (PayDunya)
+                      </a>
+                    ) : (
+                      <span className="text-amber-300 font-medium">
+                        {paymentPrompt.loading
+                          ? 'Préparation du lien Orange Money...'
+                          : paymentPrompt.instructions}
+                      </span>
+                    )}
+                  </div>
+                )}
             </div>
           </div>
           <button
@@ -1448,6 +1521,39 @@ export const ClientPortal: React.FC = () => {
                               {ord.payment_method.replace('_', ' ')}
                             </span>
                           </span>
+                          {ord.payment_method === 'orange_money' &&
+                            ord.payment_status !== 'paye' &&
+                            ord.status !== 'annulee' && (
+                              <div className="mt-1.5">
+                                {paymentPrompt?.orderId === ord.id && paymentPrompt.checkoutUrl ? (
+                                  <a
+                                    href={paymentPrompt.checkoutUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#FF4D00] hover:bg-orange-500 text-white font-bold rounded-lg text-[11px] transition"
+                                  >
+                                    Ouvrir paiement Orange Money
+                                  </a>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleInitiateOrangeMoneyPayment(ord.id, ord.tracking_number)
+                                    }
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-zinc-950 hover:bg-[#FF4D00] text-white font-bold rounded-lg text-[11px] transition"
+                                  >
+                                    Régler Orange Money
+                                  </button>
+                                )}
+                                {paymentPrompt?.orderId === ord.id &&
+                                  !paymentPrompt.checkoutUrl &&
+                                  paymentPrompt.instructions && (
+                                    <p className="text-[11px] text-amber-700 font-medium mt-1">
+                                      {paymentPrompt.instructions}
+                                    </p>
+                                  )}
+                              </div>
+                            )}
                         </div>
 
                         <div className="p-3 rounded-2xl bg-zinc-50 border border-zinc-200">

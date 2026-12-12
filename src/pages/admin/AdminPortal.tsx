@@ -9,6 +9,8 @@ import { canAccessSpace } from '../../lib/security';
 import { isValidOtpCodeFormat, normalizePhoneE164 } from '../../lib/authVerification';
 import { AdminDashboardStats } from '../../components/admin/AdminDashboardStats';
 import { DatabaseManagerTab } from '../../components/admin/DatabaseManagerTab';
+import { AdminWalletFinanceSection } from '../../components/admin/AdminWalletFinanceSection';
+import { DEFAULT_COURIER_COMMISSION_PERCENT } from '../../lib/commission';
 import {
   LayoutDashboard,
   Bike,
@@ -578,7 +580,7 @@ export const AdminPortal: React.FC = () => {
   const handleApproveCourier = async (courierId: string, fullName: string, defaultRate?: number) => {
     setProcessingCourierId(courierId);
     setCourierActionFeedback(null);
-    const chosenRate = commissionRates[courierId] ?? defaultRate ?? 70;
+    const chosenRate = commissionRates[courierId] ?? defaultRate ?? DEFAULT_COURIER_COMMISSION_PERCENT;
     const res = await approveCourier(courierId, chosenRate);
     setProcessingCourierId(null);
     if (res.success) {
@@ -662,7 +664,7 @@ export const AdminPortal: React.FC = () => {
   const handleReactivateCourier = async (courier: CourierProfile) => {
     setProcessingCourierId(courier.id);
     setCourierActionFeedback(null);
-    const res = await reactivateCourier(courier.id, courier.commission_rate_percent || 70);
+    const res = await reactivateCourier(courier.id, courier.commission_rate_percent || DEFAULT_COURIER_COMMISSION_PERCENT);
     setProcessingCourierId(null);
     if (res.success) {
       setCourierActionFeedback({
@@ -871,7 +873,7 @@ export const AdminPortal: React.FC = () => {
                 : 'text-zinc-300 hover:text-white hover:bg-zinc-900'
             }`}
           >
-            <CreditCard className="w-4 h-4" /> Paiements
+            <CreditCard className="w-4 h-4" /> Paiements &amp; 20 %
           </button>
         )}
 
@@ -1340,7 +1342,7 @@ export const AdminPortal: React.FC = () => {
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                 {filteredApplications.map((c) => {
                   const isProcessing = processingCourierId === c.id;
-                  const currentCommission = commissionRates[c.id] ?? c.commission_rate_percent ?? 70;
+                  const currentCommission = commissionRates[c.id] ?? c.commission_rate_percent ?? DEFAULT_COURIER_COMMISSION_PERCENT;
                   const badge = getCourierStatusBadge(c);
 
                   return (
@@ -2067,14 +2069,19 @@ export const AdminPortal: React.FC = () => {
                 </div>
                 <div>
                   <h3 className="text-sm font-extrabold text-white">
-                    Encaissements Orange Money &amp; Espèces (COD)
+                    Commissions (20 % Plateforme), Portefeuilles &amp; Encaissements
                   </h3>
                   <p className="text-xs text-zinc-400 mt-0.5">
-                    Suivez les règlements Orange Money Mali et rapprochez les encaissements en espèces perçus par vos livreurs.
+                    Suivez vos 20 % générés sur chaque livraison, créditez les recharges prépayées des livreurs et contrôlez vos règlements Orange Money &amp; Espèces.
                   </p>
                 </div>
               </div>
             </div>
+
+            <AdminWalletFinanceSection
+              getAuthToken={getAuthToken}
+              isPrimaryAdmin={isPrimaryAdmin}
+            />
 
             <div className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl p-5 sm:p-6 space-y-4 shadow-xl">
               <h3 className="text-sm font-extrabold text-zinc-950 flex items-center gap-2">

@@ -27,7 +27,7 @@ export function buildFaqPrompt(filter: FaqFilter, customQuestion?: string): stri
     filter === 'client'
       ? 'exclusivement les clients expéditeurs (création de commande, suivi BKO-XXXX, code OTP)'
       : filter === 'livreur'
-      ? 'exclusivement les candidats livreurs et coursiers (inscription, pièces justificatives, validation admin, commission 70%)'
+      ? 'exclusivement les candidats livreurs et coursiers (inscription, pièces justificatives, validation admin, commission 80%)'
       : filter === 'tarifs'
       ? 'exclusivement les tarifs en FCFA à Bamako et les modes de paiement (Orange Money Mali et espèces/COD)'
       : filter === 'securite'
@@ -42,7 +42,7 @@ export function buildFaqPrompt(filter: FaqFilter, customQuestion?: string): stri
     '- Remise sécurisée : un code OTP secret à 4 chiffres est remis au client/destinataire pour confirmer la livraison finale.',
     '- Suivi public : chaque colis possède un numéro BKO-YYYY-XXXX consultable sans compte dans « Suivi Public ».',
     '- Paiements : Orange Money Mali ou espèces à la livraison (COD).',
-    '- Livreurs : inscription avec téléphone malien, véhicule, permis et pièce d’identité (NINA/Biométrique/Passeport/Permis) ; statut initial « En attente » jusqu’à validation par l’administrateur ; rémunération 70% de commission.',
+    '- Livreurs : inscription avec téléphone malien, véhicule, permis et pièce d’identité (NINA/Biométrique/Passeport/Permis) ; statut initial « En attente » jusqu’à validation par l’administrateur ; rémunération 80% de commission.',
     '- Connexion automatique : option sécurisée 30 jours pour Clients et Livreurs (jamais pour les admins).',
   ].join('\n');
 

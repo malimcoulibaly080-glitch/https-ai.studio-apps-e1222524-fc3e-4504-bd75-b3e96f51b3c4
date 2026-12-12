@@ -1419,7 +1419,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       is_active: false, // Obligatoire jusqu'à validation par l'admin
       is_online: false,
       last_seen_at: now,
-      commission_rate_percent: 70,
+      commission_rate_percent: 80,
       total_deliveries: 0,
       total_earnings_fcfa: 0,
       created_at: now,
