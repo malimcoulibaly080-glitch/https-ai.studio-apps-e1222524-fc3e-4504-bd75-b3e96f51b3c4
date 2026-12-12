@@ -9,6 +9,7 @@ import {
 import { validatePassword } from '../../lib/security';
 import {
   X,
+  Lock,
   ShieldCheck,
   Eye,
   EyeOff,
@@ -16,8 +17,6 @@ import {
   Camera,
   FileCheck,
   Smartphone,
-  Lock,
-  ChevronDown,
   Loader2,
   UserCheck,
 } from 'lucide-react';
@@ -33,7 +32,6 @@ export const AuthFormContent: React.FC<AuthFormProps> = ({
 }) => {
   const {
     signInClientOrCourier,
-    signInAdminTransition,
     signUpClient,
     signUpCourier,
   } = useAuth();
@@ -64,14 +62,6 @@ export const AuthFormContent: React.FC<AuthFormProps> = ({
   const [commune, setCommune] = useState('Commune IV');
   const [quartier, setQuartier] = useState('Hamdallaye ACI 2000');
   const [addressDetails, setAddressDetails] = useState('');
-
-  // Discreet Admin access (preserved exclusively for Admin)
-  const [adminTransitionOpen, setAdminTransitionOpen] = useState(false);
-  const [adminEmail, setAdminEmail] = useState('');
-  const [adminPassword, setAdminPassword] = useState('');
-  const [showAdminPassword, setShowAdminPassword] = useState(false);
-  const [adminLoading, setAdminLoading] = useState(false);
-  const [adminErrorMsg, setAdminErrorMsg] = useState<string | null>(null);
 
   // Courier-specific states
   const [vehicleType, setVehicleType] = useState<'moto' | 'tricycle' | 'voiture' | 'camionnette'>('moto');
@@ -192,24 +182,6 @@ export const AuthFormContent: React.FC<AuthFormProps> = ({
       setErrorMsg(err?.message || 'Une erreur est survenue.');
     } finally {
       setLoading(false);
-    }
-  };
-
-  const handleAdminTransitionSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAdminLoading(true);
-    setAdminErrorMsg(null);
-    try {
-      const res = await signInAdminTransition(adminEmail, adminPassword);
-      if (res.success) {
-        onSuccess?.();
-      } else {
-        setAdminErrorMsg(res.error || 'Identifiants administrateur invalides.');
-      }
-    } catch (err: any) {
-      setAdminErrorMsg(err?.message || 'Erreur lors de la connexion administrateur.');
-    } finally {
-      setAdminLoading(false);
     }
   };
 
@@ -763,92 +735,6 @@ export const AuthFormContent: React.FC<AuthFormProps> = ({
           </button>
         </div>
       </form>
-
-      {/* Discreet Admin Access (strictly reserved for Administrateur) */}
-      {mode === 'login' && (
-        <div className="px-6 pb-5 pt-2 border-t border-slate-800/70">
-          <button
-            type="button"
-            onClick={() => {
-              setAdminTransitionOpen((prev) => !prev);
-              setAdminErrorMsg(null);
-            }}
-            aria-expanded={adminTransitionOpen}
-            className="w-full flex items-center justify-between text-[11px] font-medium text-slate-400 hover:text-slate-200 transition py-1"
-          >
-            <span className="flex items-center gap-1.5">
-              <Lock className="w-3 h-3 text-slate-500" />
-              Accès Administrateur
-            </span>
-            <ChevronDown
-              className={`w-3.5 h-3.5 transition-transform ${adminTransitionOpen ? 'rotate-180' : ''}`}
-            />
-          </button>
-
-          {adminTransitionOpen && (
-            <form onSubmit={handleAdminTransitionSubmit} className="mt-3 p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-3 text-xs">
-              {adminErrorMsg && (
-                <div
-                  role="alert"
-                  className="p-2.5 bg-rose-500/10 border border-rose-500/30 rounded-lg text-rose-300 text-[11px]"
-                >
-                  {adminErrorMsg}
-                </div>
-              )}
-
-              <div>
-                <label htmlFor="bko-admin-email" className="text-slate-400 font-medium block mb-1">
-                  E-mail Administrateur *
-                </label>
-                <input
-                  id="bko-admin-email"
-                  type="email"
-                  autoComplete="email"
-                  required
-                  placeholder="admin@bko-livraison.ml"
-                  value={adminEmail}
-                  onChange={(e) => setAdminEmail(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-white text-xs outline-hidden focus:border-orange-500 font-mono"
-                />
-              </div>
-
-              <div>
-                <label htmlFor="bko-admin-password" className="text-slate-400 font-medium block mb-1">
-                  Mot de passe *
-                </label>
-                <div className="relative">
-                  <input
-                    id="bko-admin-password"
-                    type={showAdminPassword ? 'text' : 'password'}
-                    autoComplete="current-password"
-                    required
-                    placeholder="••••••••"
-                    value={adminPassword}
-                    onChange={(e) => setAdminPassword(e.target.value)}
-                    className="w-full px-3 py-2 pr-10 bg-slate-900 border border-slate-800 rounded-xl text-white text-xs outline-hidden focus:border-orange-500 font-mono"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowAdminPassword(!showAdminPassword)}
-                    aria-label="Afficher ou masquer le mot de passe administrateur"
-                    className="absolute right-2.5 top-2 text-slate-400 hover:text-white"
-                  >
-                    {showAdminPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
-
-              <button
-                type="submit"
-                disabled={adminLoading}
-                className="w-full py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-white font-semibold text-xs border border-slate-700 transition"
-              >
-                {adminLoading ? 'Vérification...' : 'Connexion Administrateur'}
-              </button>
-            </form>
-          )}
-        </div>
-      )}
     </div>
   );
 };

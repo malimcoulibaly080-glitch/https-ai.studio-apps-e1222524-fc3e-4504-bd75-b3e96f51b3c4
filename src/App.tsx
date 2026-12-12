@@ -18,7 +18,7 @@ import { PublicTrackingModal } from './components/tracking/PublicTrackingModal';
 import { AuthModal, AuthFormContent } from './components/auth/AuthModal';
 import { DynamicFaqSection } from './components/faq/DynamicFaqSection';
 import { PromoShowcaseBanner } from './components/promo/PromoShowcaseBanner';
-import { ShieldCheck, Bike, Package, Search, ShieldAlert, Loader2 } from 'lucide-react';
+import { ShieldCheck, Bike, Package, Search, ShieldAlert, Loader2, Lock, Eye, EyeOff } from 'lucide-react';
 
 // 3 Dedicated Commercial Spaces
 import { ClientPortal } from './pages/client/ClientPortal';
@@ -42,7 +42,7 @@ function getPathForSpace(space: AppSpace): string {
 }
 
 const MainAppContent: React.FC = () => {
-  const { currentUser, isAuthenticated, isAuthLoading, activeSpace, setActiveSpace } = useAuth();
+  const { currentUser, isAuthenticated, isAuthLoading, activeSpace, setActiveSpace, signInAdminTransition } = useAuth();
   const { quotaExceeded } = useMaps();
 
   // Modals state
@@ -51,6 +51,11 @@ const MainAppContent: React.FC = () => {
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [authDefaultMode, setAuthDefaultMode] = useState<'login' | 'signup_client' | 'signup_courier'>('login');
   const [accessDeniedMessage, setAccessDeniedMessage] = useState<string | null>(null);
+  const [adminEmail, setAdminEmail] = useState('');
+  const [adminPassword, setAdminPassword] = useState('');
+  const [showAdminPassword, setShowAdminPassword] = useState(false);
+  const [adminLoginLoading, setAdminLoginLoading] = useState(false);
+  const [adminLoginError, setAdminLoginError] = useState<string | null>(null);
   const authSectionRef = useRef<HTMLDivElement | null>(null);
   const [currentPath, setCurrentPath] = useState<string>(() =>
     typeof window !== 'undefined' ? window.location.pathname : '/'
@@ -84,16 +89,10 @@ const MainAppContent: React.FC = () => {
     const requestedSpace = getSpaceFromPathname(currentPath);
 
     if (!isAuthenticated || !currentUser) {
-      if (requestedSpace) {
-        if (requestedSpace === 'admin') {
-          setAccessDeniedMessage(
-            'Accès refusé (403) : cet espace administrateur est strictement privé.'
-          );
-        } else {
-          setAccessDeniedMessage(
-            'Accès refusé : veuillez vous connecter pour accéder à cet espace.'
-          );
-        }
+      if (requestedSpace && requestedSpace !== 'admin') {
+        setAccessDeniedMessage(
+          'Accès refusé : veuillez vous connecter pour accéder à cet espace.'
+        );
         if (window.location.pathname !== '/') {
           window.history.replaceState(null, '', '/');
           setCurrentPath('/');
@@ -134,6 +133,24 @@ const MainAppContent: React.FC = () => {
   const handleSelectAuthModeFromPromo = (mode: 'login' | 'signup_client' | 'signup_courier') => {
     setAuthDefaultMode(mode);
     authSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+
+    const isDirectAdminRoute = getSpaceFromPathname(currentPath) === 'admin';
+
+  const handlePrivateAdminSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAdminLoginLoading(true);
+    setAdminLoginError(null);
+    try {
+      const res = await signInAdminTransition(adminEmail, adminPassword);
+      if (!res.success) {
+        setAdminLoginError(res.error || 'Identifiants administrateur invalides.');
+      }
+    } catch (err: any) {
+      setAdminLoginError(err?.message || 'Erreur lors de la connexion administrateur.');
+    } finally {
+      setAdminLoginLoading(false);
+    }
   };
 
   return (
@@ -198,6 +215,85 @@ const MainAppContent: React.FC = () => {
             </p>
           </div>
         ) : !isAuthenticated || !currentUser ? (
+          isDirectAdminRoute ? (
+            <div className="max-w-md mx-auto py-12">
+              <div className="bg-slate-900/95 backdrop-blur-md border border-slate-800 rounded-2xl shadow-2xl overflow-hidden">
+                <div className="px-6 py-4 border-b border-slate-800 bg-slate-950/80 flex items-center justify-between">
+                  <span className="text-sm font-bold text-white flex items-center gap-2">
+                    <Lock className="w-4 h-4 text-orange-500" />
+                    Administration Privée
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      window.history.replaceState(null, '', '/');
+                      setCurrentPath('/');
+                    }}
+                    className="text-xs text-slate-400 hover:text-white transition"
+                  >
+                    Accueil
+                  </button>
+                </div>
+                <form onSubmit={handlePrivateAdminSubmit} className="p-6 space-y-4 text-xs">
+                  {adminLoginError && (
+                    <div
+                      role="alert"
+                      className="p-3 bg-rose-500/10 border border-rose-500/30 rounded-xl text-rose-300"
+                    >
+                      {adminLoginError}
+                    </div>
+                  )}
+                  <div>
+                    <label htmlFor="bko-private-admin-email" className="text-slate-400 font-medium block mb-1">
+                      E-mail Administrateur *
+                    </label>
+                    <input
+                      id="bko-private-admin-email"
+                      type="email"
+                      autoComplete="email"
+                      required
+                      placeholder="admin@bko-livraison.ml"
+                      value={adminEmail}
+                      onChange={(e) => setAdminEmail(e.target.value)}
+                      className="w-full px-3 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-white text-xs outline-hidden focus:border-orange-500 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="bko-private-admin-password" className="text-slate-400 font-medium block mb-1">
+                      Mot de passe *
+                    </label>
+                    <div className="relative">
+                      <input
+                        id="bko-private-admin-password"
+                        type={showAdminPassword ? 'text' : 'password'}
+                        autoComplete="current-password"
+                        required
+                        placeholder="••••••••"
+                        value={adminPassword}
+                        onChange={(e) => setAdminPassword(e.target.value)}
+                        className="w-full px-3 py-2.5 pr-10 bg-slate-950 border border-slate-800 rounded-xl text-white text-xs outline-hidden focus:border-orange-500 font-mono"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowAdminPassword((prev) => !prev)}
+                        aria-label="Afficher ou masquer le mot de passe"
+                        className="absolute right-2.5 top-2.5 text-slate-400 hover:text-white"
+                      >
+                        {showAdminPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={adminLoginLoading}
+                    className="w-full py-2.5 rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-50 text-white font-bold text-xs transition"
+                  >
+                    {adminLoginLoading ? 'Vérification...' : 'Se connecter'}
+                  </button>
+                </form>
+              </div>
+            </div>
+          ) : (
           <div className="space-y-6 py-2 sm:py-4">
             {/* Animated Official Promotional Hero & Live Bamako Route Dynamics */}
             <PromoShowcaseBanner
@@ -273,6 +369,7 @@ const MainAppContent: React.FC = () => {
               </div>
             </div>
           </div>
+          )
         ) : (
           <>
             {activeSpace === 'client' && canAccessSpace(currentUser.role, 'client') && <ClientPortal />}
