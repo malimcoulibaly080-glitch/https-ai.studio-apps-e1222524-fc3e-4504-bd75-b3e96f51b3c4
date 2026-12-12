@@ -6748,10 +6748,14 @@ app.post('/api/payments/paydunya/ipn', async (req: Request, res: Response) => {
           .eq('order_id', orderId);
         await supabaseAdmin.from('payment_events').insert([
           {
+            id: crypto.randomUUID(),
             order_id: orderId,
             provider: 'paydunya',
             event_type: 'ipn_completed',
-            payload: ipnData,
+            provider_token: invoiceToken || null,
+            raw_payload: ipnData,
+            verified: true,
+            processed: true,
           },
         ]);
       } catch {

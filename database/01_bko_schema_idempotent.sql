@@ -196,7 +196,7 @@ CREATE TABLE IF NOT EXISTS public.couriers (
     driver_license_file_name TEXT,
     driver_license_url TEXT,
     rejection_reason TEXT,
-    commission_rate_percent NUMERIC(5,2) DEFAULT 70.0,
+    commission_rate_percent NUMERIC(5,2) DEFAULT 80.0,
     total_deliveries INTEGER DEFAULT 0,
     total_earnings_fcfa NUMERIC(12,2) DEFAULT 0,
     is_online BOOLEAN NOT NULL DEFAULT false,
@@ -230,7 +230,7 @@ BEGIN
         ALTER TABLE public.couriers ADD COLUMN rejection_reason TEXT;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'couriers' AND column_name = 'commission_rate_percent') THEN
-        ALTER TABLE public.couriers ADD COLUMN commission_rate_percent NUMERIC(5,2) DEFAULT 70.0;
+        ALTER TABLE public.couriers ADD COLUMN commission_rate_percent NUMERIC(5,2) DEFAULT 80.0;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'couriers' AND column_name = 'is_online') THEN
         ALTER TABLE public.couriers ADD COLUMN is_online BOOLEAN NOT NULL DEFAULT false;
@@ -493,7 +493,10 @@ CREATE TABLE IF NOT EXISTS public.payment_events (
     order_id UUID REFERENCES public.orders(id) ON DELETE SET NULL,
     provider TEXT NOT NULL,
     event_type TEXT NOT NULL,
-    payload JSONB NOT NULL,
+    provider_token TEXT,
+    raw_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    verified BOOLEAN NOT NULL DEFAULT false,
+    processed BOOLEAN NOT NULL DEFAULT false,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
@@ -904,7 +907,7 @@ BEGIN
     WHERE id = p_order_id
     RETURNING * INTO v_order_record;
 
-    v_earnings := ROUND(v_order_record.delivery_fee_fcfa * (COALESCE(v_courier_record.commission_rate_percent, 70.0) / 100.0));
+    v_earnings := ROUND(v_order_record.delivery_fee_fcfa * (COALESCE(v_courier_record.commission_rate_percent, 80.0) / 100.0));
 
     UPDATE public.couriers
     SET
