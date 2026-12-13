@@ -10,7 +10,9 @@ import { isValidOtpCodeFormat, normalizePhoneE164 } from '../../lib/authVerifica
 import { AdminDashboardStats } from '../../components/admin/AdminDashboardStats';
 import { DatabaseManagerTab } from '../../components/admin/DatabaseManagerTab';
 import { AdminWalletFinanceSection } from '../../components/admin/AdminWalletFinanceSection';
+import { AdminFleetLiveMap } from '../../components/admin/AdminFleetLiveMap';
 import { DEFAULT_COURIER_COMMISSION_PERCENT } from '../../lib/commission';
+import { apiFetch } from '../../lib/apiClient';
 import {
   LayoutDashboard,
   Bike,
@@ -46,6 +48,7 @@ import { AuditLogEntry, ClientProfile, CourierProfile, ExpenseCategory } from '.
 
 type AdminTab =
   | 'dashboard'
+  | 'fleet_map'
   | 'applications'
   | 'couriers'
   | 'orders'
@@ -102,6 +105,7 @@ export const AdminPortal: React.FC = () => {
     payments,
     expenses,
     auditLogs,
+    liveLocationsByCourierId,
     pricingRule,
     financialSummary,
     exactCounts,
@@ -269,7 +273,7 @@ export const AdminPortal: React.FC = () => {
         setUnverifiedSummary((prev) => ({ ...prev, loading: false }));
         return;
       }
-      const res = await fetch('/api/admin/unverified-accounts-summary', {
+      const res = await apiFetch('/api/admin/unverified-accounts-summary', {
         headers: { Authorization: `Bearer ${token}` },
       });
       const json = await res.json().catch(() => ({}));
@@ -292,7 +296,7 @@ export const AdminPortal: React.FC = () => {
     try {
       const token = await getAuthToken();
       if (!token) return;
-      const res = await fetch('/api/admin/config-health', {
+      const res = await apiFetch('/api/admin/config-health', {
         headers: { Authorization: `Bearer ${token}` },
       });
       const json = await res.json().catch(() => ({}));
@@ -372,7 +376,7 @@ export const AdminPortal: React.FC = () => {
         setAdminPhoneVerificationToken(verifiedToken);
       }
 
-      const res = await fetch('/api/admin/bind-phone', {
+      const res = await apiFetch('/api/admin/bind-phone', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -421,7 +425,7 @@ export const AdminPortal: React.FC = () => {
         }));
         return;
       }
-      const res = await fetch('/api/admin/purge-unverified-accounts', {
+      const res = await apiFetch('/api/admin/purge-unverified-accounts', {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -715,7 +719,7 @@ export const AdminPortal: React.FC = () => {
   };
 
   const handleDashboardNavigate = (tab: string, filter?: string) => {
-    if (['applications', 'couriers', 'clients'].includes(tab) && !canManageOperations) return;
+    if (['applications', 'couriers', 'clients', 'fleet_map'].includes(tab) && !canManageOperations) return;
     if (['payments', 'expenses'].includes(tab) && !canManageFinance) return;
     if (['database', 'pricing'].includes(tab) && !isPrimaryAdmin) return;
     setActiveTab(tab as AdminTab);
@@ -791,6 +795,21 @@ export const AdminPortal: React.FC = () => {
         >
           <LayoutDashboard className="w-4 h-4" /> Tableau de bord général
         </button>
+
+        {canManageOperations && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('fleet_map')}
+            className={`min-h-[42px] flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition shrink-0 whitespace-nowrap ${
+              activeTab === 'fleet_map'
+                ? 'bg-[#FF4D00] text-white shadow-md shadow-orange-950/40'
+                : 'text-zinc-300 hover:text-white hover:bg-zinc-900'
+            }`}
+          >
+            <Radio className="w-4 h-4 text-emerald-400" />
+            <span>Carte Flotte Live ({onlineCouriers.length})</span>
+          </button>
+        )}
 
         {canManageOperations && (
           <button
@@ -1241,6 +1260,23 @@ export const AdminPortal: React.FC = () => {
                 </div>
               )}
             </div>
+          </motion.div>
+        )}
+
+        {/* TAB 1B: LIVE FLEET GPS MAP */}
+        {activeTab === 'fleet_map' && canManageOperations && (
+          <motion.div
+            key="admin-fleet-map"
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+          >
+            <AdminFleetLiveMap
+              couriers={couriers}
+              orders={orders}
+              liveLocationsByCourierId={liveLocationsByCourierId}
+              onRefresh={refreshFromSupabase}
+            />
           </motion.div>
         )}
 

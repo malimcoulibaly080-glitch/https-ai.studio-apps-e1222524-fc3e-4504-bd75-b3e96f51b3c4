@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="100%" height="100%">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B192C" />
+      <stop offset="100%" stop-color="#1E3E62" />
+    </linearGradient>
+    <linearGradient id="orangeGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FB923C" />
+      <stop offset="100%" stop-color="#EA580C" />
+    </linearGradient>
+  </defs>
+  <!-- Background with rounded corners for app icon standard -->
+  <rect width="512" height="512" rx="112" fill="url(#bgGrad)" />
+  
+  <!-- Outer accent ring -->
+  <rect x="16" y="16" width="480" height="480" rx="96" fill="none" stroke="#EA580C" stroke-width="4" stroke-opacity="0.35" />
+
+  <!-- Delivery Express Parcel Box & Speed lines -->
+  <g transform="translate(60, 56)">
+    <!-- Motion lines representing rapid transit in Bamako -->
+    <path d="M40 160 L130 160" stroke="#F97316" stroke-width="14" stroke-linecap="round" opacity="0.8" />
+    <path d="M20 200 L110 200" stroke="#F97316" stroke-width="14" stroke-linecap="round" opacity="0.6" />
+    <path d="M50 240 L140 240" stroke="#F97316" stroke-width="14" stroke-linecap="round" opacity="0.4" />
+
+    <!-- 3D Isometric Shipping Box -->
+    <!-- Top Face -->
+    <polygon points="256,60 360,115 256,170 152,115" fill="#FED7AA" />
+    <!-- Left Face -->
+    <polygon points="152,115 256,170 256,290 152,235" fill="url(#orangeGrad)" />
+    <!-- Right Face -->
+    <polygon points="256,170 360,115 360,235 256,290" fill="#C2410C" />
+    
+    <!-- Delivery Tape / Ribbon -->
+    <path d="M256 60 L256 170 L256 290" stroke="#FFFFFF" stroke-width="8" stroke-linecap="round" opacity="0.9" />
+    <path d="M152 175 L256 230 L360 175" stroke="#FFFFFF" stroke-width="8" stroke-linecap="round" opacity="0.9" />
+
+    <!-- Location GPS Pin pin badge on package -->
+    <circle cx="256" cy="170" r="22" fill="#FFFFFF" />
+    <circle cx="256" cy="170" r="14" fill="#0B192C" />
+    <circle cx="256" cy="170" r="6" fill="#EA580C" />
+  </g>
+
+  <!-- Typography: BKO LIVRAISON -->
+  <text x="256" y="415" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="900" font-size="46" fill="#FFFFFF" text-anchor="middle" letter-spacing="4">
+    BKO<tspan fill="#F97316">·</tspan>LIVRAISON
+  </text>
+  <text x="256" y="450" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" font-size="20" fill="#94A3B8" text-anchor="middle" letter-spacing="2">
+    BAMAKO EXPRESS LOGISTICS
+  </text>
+</svg>

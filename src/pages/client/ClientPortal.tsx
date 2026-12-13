@@ -11,6 +11,8 @@ import {
 import { ORDER_STATUS_LABELS, ORDER_STATUS_COLORS } from '../../lib/tracking';
 import { canAccessSpace } from '../../lib/security';
 import { getCoordinatesForZone, isValidCoordinatePair } from '../../lib/geolocation';
+import { apiFetch } from '../../lib/apiClient';
+import { requestCurrentGpsPosition } from '../../lib/nativeGps';
 import { useMaps } from '../../context/MapsContext';
 import { ReceiptModal } from '../../components/orders/ReceiptModal';
 import { BamakoLocationPickerModal, PickedBamakoLocation } from '../../components/maps/BamakoLocationPickerModal';
@@ -41,7 +43,7 @@ import {
   Truck,
   Wallet,
 } from 'lucide-react';
-import { Order, PaymentMethod } from '../../types';
+import { Order } from '../../types';
 
 const QUICK_PARCEL_SERVICES: {
   id: string;
@@ -91,6 +93,7 @@ export const ClientPortal: React.FC = () => {
   const {
     orders,
     savedAddresses,
+    liveLocationsByCourierId,
     addSavedAddress,
     deleteSavedAddress,
     createOrder,
@@ -126,18 +129,10 @@ export const ClientPortal: React.FC = () => {
   const [parcelDesc, setParcelDesc] = useState('');
   const [parcelWeight, setParcelWeight] = useState(1);
   const [codAmount, setCodAmount] = useState(0);
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('orange_money');
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [orderCreatedBanner, setOrderCreatedBanner] = useState<Order | null>(null);
-  const [paymentPrompt, setPaymentPrompt] = useState<{
-    orderId: string;
-    trackingNumber: string;
-    checkoutUrl?: string;
-    instructions?: string;
-    loading?: boolean;
-  } | null>(null);
 
   // Address creation state
   const [isAddingAddress, setIsAddingAddress] = useState(false);
@@ -176,7 +171,7 @@ export const ClientPortal: React.FC = () => {
 
     let active = true;
     const timer = window.setTimeout(() => {
-      fetch('/api/maps/route-estimate', {
+      apiFetch('/api/maps/route-estimate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ origin, destination, travelMode: 'TWO_WHEELER' }),
@@ -212,54 +207,51 @@ export const ClientPortal: React.FC = () => {
     ? { ...baseRouteEstimate, distanceKm: liveRouteCalc.distanceKm, durationMin: liveRouteCalc.durationMin }
     : baseRouteEstimate;
 
-  const handleUseMyGpsForPickup = () => {
+  const handleUseMyGpsForPickup = async () => {
     setGpsStatusBanner(null);
-    if (!navigator.geolocation) {
-      setGpsStatusBanner('La géolocalisation GPS n’est pas disponible sur cet appareil.');
-      return;
-    }
-
     setIsLocatingPickupGps(true);
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        const lat = Number(pos.coords.latitude.toFixed(6));
-        const lng = Number(pos.coords.longitude.toFixed(6));
-        setPickupLat(lat);
-        setPickupLng(lng);
-
-        try {
-          const res = await fetch('/api/maps/reverse-geocode', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ lat, lng }),
-          });
-          if (res.status === 429) reportQuotaExceeded();
-          const data = await res.json();
-          if (data?.quotaExceeded) reportQuotaExceeded();
-          if (data?.success) {
-            if (data.commune) setPickupCommune(data.commune);
-            if (data.quartier) setPickupQuartier(data.quartier);
-            if (data.formattedAddress && !pickupAddress) {
-              setPickupAddress(data.formattedAddress);
-            }
-            setGpsStatusBanner(
-              `Position GPS détectée : ${data.quartier || ''}, ${data.commune || ''} (${lat.toFixed(4)}, ${lng.toFixed(4)})`
-            );
-          }
-        } catch {
-          setGpsStatusBanner(`Position GPS détectée (${lat.toFixed(4)}, ${lng.toFixed(4)}).`);
-        } finally {
-          setIsLocatingPickupGps(false);
-        }
-      },
-      () => {
-        setIsLocatingPickupGps(false);
+    try {
+      const gpsRes = await requestCurrentGpsPosition();
+      if (!gpsRes.ok || !gpsRes.point) {
         setGpsStatusBanner(
-          'Accès GPS refusé ou indisponible. Vous pouvez cliquer sur « Choisir sur la carte » pour placer votre point.'
+          gpsRes.errorMessage ||
+            'Accès GPS refusé ou indisponible. Vous pouvez cliquer sur « Choisir sur la carte » pour placer votre point.'
         );
-      },
-      { enableHighAccuracy: true, timeout: 10000, maximumAge: 15000 }
-    );
+        return;
+      }
+
+      const lat = Number(gpsRes.point.lat.toFixed(6));
+      const lng = Number(gpsRes.point.lng.toFixed(6));
+      setPickupLat(lat);
+      setPickupLng(lng);
+
+      try {
+        const res = await apiFetch('/api/maps/reverse-geocode', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ lat, lng }),
+        });
+        if (res.status === 429) reportQuotaExceeded();
+        const data = await res.json();
+        if (data?.quotaExceeded) reportQuotaExceeded();
+        if (data?.success) {
+          if (data.commune) setPickupCommune(data.commune);
+          if (data.quartier) setPickupQuartier(data.quartier);
+          if (data.formattedAddress && !pickupAddress) {
+            setPickupAddress(data.formattedAddress);
+          }
+          setGpsStatusBanner(
+            `Position GPS détectée : ${data.quartier || ''}, ${data.commune || ''} (${lat.toFixed(4)}, ${lng.toFixed(4)})`
+          );
+          return;
+        }
+      } catch {
+        // Fallback below
+      }
+      setGpsStatusBanner(`Position GPS détectée (${lat.toFixed(4)}, ${lng.toFixed(4)}).`);
+    } finally {
+      setIsLocatingPickupGps(false);
+    }
   };
 
   const handleLocationPicked = (loc: PickedBamakoLocation) => {
@@ -346,16 +338,11 @@ export const ClientPortal: React.FC = () => {
         parcel_weight_kg: Number(parcelWeight),
         delivery_fee_fcfa: estimatedPrice,
         cod_amount_fcfa: Number(codAmount),
-        payment_method: paymentMethod,
-        payment_provider: paymentMethod === 'especes' ? 'cash' : 'direct',
+        payment_method: 'especes',
+        payment_provider: 'cash',
       });
 
       setOrderCreatedBanner(created);
-      if (created.payment_method === 'orange_money') {
-        void handleInitiateOrangeMoneyPayment(created.id, created.tracking_number);
-      } else {
-        setPaymentPrompt(null);
-      }
 
       setParcelDesc('');
       setDeliveryName('');
@@ -368,46 +355,6 @@ export const ClientPortal: React.FC = () => {
       setFormError(`Erreur lors de la création de la commande : ${err.message}`);
     } finally {
       setIsSubmitting(false);
-    }
-  };
-
-  const handleInitiateOrangeMoneyPayment = async (orderId: string, trackingNumber: string) => {
-    const token = await getAuthToken();
-    if (!token) return;
-    setPaymentPrompt({ orderId, trackingNumber, loading: true });
-    try {
-      const res = await fetch('/api/payments/create-invoice', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ orderId }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && data?.success) {
-        setPaymentPrompt({
-          orderId,
-          trackingNumber,
-          checkoutUrl: data.checkoutUrl || undefined,
-          instructions: data.instructions || data.message || undefined,
-          loading: false,
-        });
-      } else {
-        setPaymentPrompt({
-          orderId,
-          trackingNumber,
-          instructions: data?.error || 'Impossible d’initialiser le paiement Orange Money.',
-          loading: false,
-        });
-      }
-    } catch {
-      setPaymentPrompt({
-        orderId,
-        trackingNumber,
-        instructions: 'Erreur réseau lors de l’initialisation du paiement.',
-        loading: false,
-      });
     }
   };
 
@@ -486,11 +433,6 @@ export const ClientPortal: React.FC = () => {
 
     setParcelDesc(ord.parcel_description);
     if (ord.parcel_weight_kg) setParcelWeight(ord.parcel_weight_kg);
-    setPaymentMethod(
-      ord.payment_method === 'especes' || ord.payment_method === 'orange_money'
-        ? ord.payment_method
-        : 'orange_money'
-    );
     setGpsStatusBanner(`Trajet prérempli depuis ${ord.tracking_number}.`);
   };
 
@@ -592,27 +534,6 @@ export const ClientPortal: React.FC = () => {
                   {orderCreatedBanner.otp_code || orderCreatedBanner.confirmation_code}
                 </strong>
               </p>
-              {orderCreatedBanner.payment_method === 'orange_money' &&
-                paymentPrompt?.orderId === orderCreatedBanner.id && (
-                  <div className="mt-2 pt-2 border-t border-zinc-800 flex flex-wrap items-center gap-2">
-                    {paymentPrompt.checkoutUrl ? (
-                      <a
-                        href={paymentPrompt.checkoutUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#FF4D00] hover:bg-orange-500 text-white font-bold rounded-lg text-xs transition"
-                      >
-                        Payer via Orange Money (PayDunya)
-                      </a>
-                    ) : (
-                      <span className="text-amber-300 font-medium">
-                        {paymentPrompt.loading
-                          ? 'Préparation du lien Orange Money...'
-                          : paymentPrompt.instructions}
-                      </span>
-                    )}
-                  </div>
-                )}
             </div>
           </div>
           <button
@@ -1155,17 +1076,13 @@ export const ClientPortal: React.FC = () => {
                     </div>
 
                     <div>
-                      <label className="text-xs font-bold text-zinc-700 block mb-1.5">
+                      <span className="text-xs font-bold text-zinc-700 block mb-1.5">
                         Mode de paiement de la course
-                      </label>
-                      <select
-                        value={paymentMethod}
-                        onChange={(e) => setPaymentMethod(e.target.value as PaymentMethod)}
-                        className="w-full min-h-[44px] px-3 py-2.5 bg-zinc-50 border border-zinc-300 rounded-xl text-zinc-950 text-sm font-medium focus:bg-white focus:border-[#FF4D00] outline-hidden transition"
-                      >
-                        <option value="orange_money">Orange Money Mali</option>
-                        <option value="especes">Espèces à la livraison (Livreur)</option>
-                      </select>
+                      </span>
+                      <div className="w-full min-h-[44px] px-3.5 py-2.5 bg-zinc-100 border border-zinc-300 rounded-xl text-zinc-950 text-sm font-semibold flex items-center gap-2">
+                        <Wallet className="w-4 h-4 text-[#FF4D00] shrink-0" />
+                        <span>Espèces à la livraison (Livreur)</span>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -1265,9 +1182,7 @@ export const ClientPortal: React.FC = () => {
                   <div className="flex items-center justify-between text-xs text-zinc-400 px-1">
                     <span className="flex items-center gap-1.5">
                       <Wallet className="w-3.5 h-3.5 text-[#FF4D00]" />
-                      {paymentMethod === 'especes'
-                        ? 'Paiement espèces au livreur'
-                        : 'Orange Money Mali'}
+                      Paiement en espèces au livreur
                     </span>
                     <span className="flex items-center gap-1 text-zinc-300 font-semibold">
                       <KeyRound className="w-3.5 h-3.5 text-[#FF4D00]" /> OTP 4 chiffres
@@ -1518,42 +1433,9 @@ export const ClientPortal: React.FC = () => {
                           <span className="font-mono font-extrabold text-zinc-950 mt-0.5 block tabular-nums">
                             {formatFCFA(ord.delivery_fee_fcfa)} ·{' '}
                             <span className="font-sans uppercase text-[11px] text-zinc-600">
-                              {ord.payment_method.replace('_', ' ')}
+                              Espèces
                             </span>
                           </span>
-                          {ord.payment_method === 'orange_money' &&
-                            ord.payment_status !== 'paye' &&
-                            ord.status !== 'annulee' && (
-                              <div className="mt-1.5">
-                                {paymentPrompt?.orderId === ord.id && paymentPrompt.checkoutUrl ? (
-                                  <a
-                                    href={paymentPrompt.checkoutUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#FF4D00] hover:bg-orange-500 text-white font-bold rounded-lg text-[11px] transition"
-                                  >
-                                    Ouvrir paiement Orange Money
-                                  </a>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      void handleInitiateOrangeMoneyPayment(ord.id, ord.tracking_number)
-                                    }
-                                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-zinc-950 hover:bg-[#FF4D00] text-white font-bold rounded-lg text-[11px] transition"
-                                  >
-                                    Régler Orange Money
-                                  </button>
-                                )}
-                                {paymentPrompt?.orderId === ord.id &&
-                                  !paymentPrompt.checkoutUrl &&
-                                  paymentPrompt.instructions && (
-                                    <p className="text-[11px] text-amber-700 font-medium mt-1">
-                                      {paymentPrompt.instructions}
-                                    </p>
-                                  )}
-                              </div>
-                            )}
                         </div>
 
                         <div className="p-3 rounded-2xl bg-zinc-50 border border-zinc-200">
@@ -1581,24 +1463,30 @@ export const ClientPortal: React.FC = () => {
                       </div>
 
                       {/* Expandable Live GPS Route & Courier Tracking Map */}
-                      {isMapExpanded && (
-                        <div className="pt-1">
-                          <DeliveryLiveMap
-                            pickupCommune={ord.pickup_commune}
-                            pickupQuartier={ord.pickup_quartier}
-                            pickupLat={ord.pickup_lat}
-                            pickupLng={ord.pickup_lng}
-                            deliveryCommune={ord.delivery_commune}
-                            deliveryQuartier={ord.delivery_quartier}
-                            deliveryLat={ord.delivery_lat}
-                            deliveryLng={ord.delivery_lng}
-                            courierLat={ord.courier_lat}
-                            courierLng={ord.courier_lng}
-                            courierName={ord.courier_name}
-                            heightClass="h-56"
-                          />
-                        </div>
-                      )}
+                      {isMapExpanded && (() => {
+                        const liveLoc = ord.courier_id ? liveLocationsByCourierId[ord.courier_id] : undefined;
+                        return (
+                          <div className="pt-1">
+                            <DeliveryLiveMap
+                              pickupCommune={ord.pickup_commune}
+                              pickupQuartier={ord.pickup_quartier}
+                              pickupLat={ord.pickup_lat}
+                              pickupLng={ord.pickup_lng}
+                              deliveryCommune={ord.delivery_commune}
+                              deliveryQuartier={ord.delivery_quartier}
+                              deliveryLat={ord.delivery_lat}
+                              deliveryLng={ord.delivery_lng}
+                              courierLat={liveLoc?.lat ?? ord.courier_lat}
+                              courierLng={liveLoc?.lng ?? ord.courier_lng}
+                              courierHeading={liveLoc?.heading ?? ord.courier_heading}
+                              courierSpeedKmh={liveLoc?.speed_kmh ?? ord.courier_speed_kmh}
+                              courierUpdatedAt={liveLoc?.recorded_at ?? ord.courier_location_updated_at}
+                              courierName={ord.courier_name}
+                              heightClass="h-56"
+                            />
+                          </div>
+                        );
+                      })()}
 
                       {/* Step history summary */}
                       {ord.status_history && ord.status_history.length > 0 && (

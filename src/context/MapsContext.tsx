@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import { APIProvider, APILoadingStatus, useApiLoadingStatus } from '@vis.gl/react-google-maps';
+import { apiFetch } from '../lib/apiClient';
 
 interface MapsConfig {
   configured: boolean;
@@ -24,7 +25,7 @@ const MAPS_LIBRARIES: string[] = ['marker'];
 const DEFAULT_CONFIG: MapsConfig = {
   configured: Boolean(import.meta.env?.VITE_GOOGLE_MAPS_API_KEY),
   apiKey: String(import.meta.env?.VITE_GOOGLE_MAPS_API_KEY || '').trim(),
-  mapId: 'DEMO_MAP_ID',
+  mapId: String(import.meta.env?.VITE_GOOGLE_MAPS_MAP_ID || 'DEMO_MAP_ID').trim() || 'DEMO_MAP_ID',
   region: 'ML',
   language: 'fr',
 };
@@ -74,7 +75,7 @@ export const MapsProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   useEffect(() => {
     let active = true;
-    fetch('/api/maps/config')
+    apiFetch('/api/maps/config')
       .then((res) => res.json())
       .then((data) => {
         if (!active || !data) return;

@@ -59,10 +59,10 @@ const PROMO_SLIDES: PromoCampaignSlide[] = [
   },
   {
     id: 'mobile-payments',
-    tag: 'Encaissement Flexible',
-    title: 'Payez par Orange Money ou en Espèces',
+    tag: 'Paiement Simple',
+    title: 'Paiement en Espèces à la Remise',
     description:
-      'Réglez vos courses par Orange Money Mali ou directement en espèces à la collecte ou à la remise.',
+      'Réglez vos courses directement en espèces à la collecte ou à la remise auprès du coursier, avec confirmation OTP.',
     highlight: 'Facturation claire en FCFA',
     ctaLabel: 'Créer un compte client',
     ctaAction: 'signup_client',

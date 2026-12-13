@@ -14,6 +14,7 @@ import {
   validatePassword,
 } from '../lib/security';
 import { normalizePhoneE164 } from '../lib/authVerification';
+import { apiFetch } from '../lib/apiClient';
 
 export interface ClientSignUpInput {
   fullName: string;
@@ -210,9 +211,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (role !== 'client' && role !== 'livreur') return;
     if (localStorage.getItem(BKO_REMEMBER_DEVICE_KEY) === '0') return;
     try {
-      const res = await fetch('/api/auth/remember-device', {
+      const res = await apiFetch('/api/auth/remember-device', {
         method: 'POST',
-        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${accessToken}`,
@@ -245,7 +245,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       // 1. Vérification serveur prioritaire (JWT + PostgreSQL public.profiles via service_role)
       if (effectiveToken) {
         try {
-          let meRes = await fetch('/api/auth/me', {
+          let meRes = await apiFetch('/api/auth/me', {
             headers: { Authorization: `Bearer ${effectiveToken}` },
           });
 
@@ -255,7 +255,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             if (refreshed?.session?.access_token) {
               effectiveToken = refreshed.session.access_token;
               lastVerifiedTokenRef.current = effectiveToken;
-              meRes = await fetch('/api/auth/me', {
+              meRes = await apiFetch('/api/auth/me', {
                 headers: { Authorization: `Bearer ${effectiveToken}` },
               });
             }
@@ -306,7 +306,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               setUserClientProfile((meData.client as ClientProfile) || null);
 
               if (p.role === 'livreur' && meData.courier) {
-                fetch('/api/courier/presence', {
+                apiFetch('/api/courier/presence', {
                   method: 'POST',
                   headers: {
                     'Content-Type': 'application/json',
@@ -398,7 +398,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (courierData) {
           setUserCourierProfile(courierData as CourierProfile);
           if (accessToken) {
-            fetch('/api/courier/presence', {
+            apiFetch('/api/courier/presence', {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -437,9 +437,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       try {
-        const res = await fetch('/api/auth/auto-login', {
+        const res = await apiFetch('/api/auth/auto-login', {
           method: 'POST',
-          credentials: 'include',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(storedAutoToken ? { autoLoginToken: storedAutoToken } : {}),
         });
@@ -529,7 +528,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         // Local HMAC token session verification via /api/auth/me (tamper-proof)
         const serverToken = typeof window !== 'undefined' ? localStorage.getItem('BKO_SESSION_TOKEN') : null;
         if (serverToken) {
-          const meRes = await fetch('/api/auth/me', {
+          const meRes = await apiFetch('/api/auth/me', {
             headers: { Authorization: `Bearer ${serverToken}` },
           });
           if (meRes.ok) {
@@ -658,7 +657,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const token = await getAuthToken();
     try {
-      const res = await fetch('/api/auth/phone-otp/send', {
+      const res = await apiFetch('/api/auth/phone-otp/send', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -703,7 +702,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const token = await getAuthToken();
 
     try {
-      const res = await fetch('/api/auth/phone-otp/verify', {
+      const res = await apiFetch('/api/auth/phone-otp/verify', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -799,9 +798,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     // 2. Fallback serveur /api/auth/client-login (résolution Téléphone -> GoTrue signInWithPassword, anti-force brute & mode local)
     try {
-      const response = await fetch('/api/auth/client-login', {
+      const response = await apiFetch('/api/auth/client-login', {
         method: 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           identifier: normalizedIdentifier,
@@ -916,7 +914,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setAuthError(errMsg);
           return { success: false, error: errMsg };
         }
-        fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
+        apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
         return { success: true, user: hydrated };
       }
       if (error && error.message !== 'Invalid login credentials') {
@@ -926,9 +924,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     try {
-      const response = await fetch('/api/auth/admin-transition-login', {
+      const response = await apiFetch('/api/auth/admin-transition-login', {
         method: 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: normalizedEmail, password }),
       });
@@ -985,9 +982,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const now = new Date().toISOString();
 
     if (supabase) {
-      const srvRes = await fetch('/api/auth/supabase-register-client', {
+      const srvRes = await apiFetch('/api/auth/supabase-register-client', {
         method: 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           fullName: data.fullName.trim(),
@@ -1040,9 +1036,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     let serverProfile: UserProfile | null = null;
     if (!supabase) {
       try {
-        const res = await fetch('/api/auth/register-client', {
+        const res = await apiFetch('/api/auth/register-client', {
           method: 'POST',
-          credentials: 'include',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             fullName: data.fullName.trim(),
@@ -1166,9 +1161,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return path;
       };
 
-      const srvRes = await fetch('/api/auth/supabase-register-courier', {
+      const srvRes = await apiFetch('/api/auth/supabase-register-courier', {
         method: 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           fullName: data.fullName.trim(),
@@ -1240,7 +1234,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (!file) return undefined;
         const dataUrl = await readFileAsDataUrl(file);
         if (!dataUrl) return undefined;
-        const upRes = await fetch('/api/courier/upload-document', {
+        const upRes = await apiFetch('/api/courier/upload-document', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -1266,7 +1260,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             if (idPath) uploadedIdUrl = idPath;
             if (licPath) uploadedLicenseUrl = licPath;
 
-            const attachRes = await fetch('/api/courier/attach-documents', {
+            const attachRes = await apiFetch('/api/courier/attach-documents', {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -1348,9 +1342,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     if (!supabase) {
       try {
-        const res = await fetch('/api/auth/register-courier', {
+        const res = await apiFetch('/api/auth/register-courier', {
           method: 'POST',
-          credentials: 'include',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             fullName: data.fullName.trim(),
@@ -1451,7 +1444,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAuthError(null);
 
     if (token && wasCourier) {
-      await fetch('/api/courier/presence', {
+      await apiFetch('/api/courier/presence', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1461,9 +1454,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }).catch(() => {});
     }
 
-    await fetch('/api/auth/logout', {
+    await apiFetch('/api/auth/logout', {
       method: 'POST',
-      credentials: 'include',
     }).catch(() => {});
 
     const supabase = getSupabase();
@@ -1488,7 +1480,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const token = await getAuthToken();
     if (token) {
-      const res = await fetch('/api/profile/update', {
+      const res = await apiFetch('/api/profile/update', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

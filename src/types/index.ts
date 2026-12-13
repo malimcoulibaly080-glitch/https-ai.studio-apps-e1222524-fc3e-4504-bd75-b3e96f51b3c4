@@ -79,11 +79,25 @@ export interface CourierProfile {
   is_online?: boolean;
   current_lat?: number;
   current_lng?: number;
+  current_heading?: number;
+  current_speed_kmh?: number;
   last_location_at?: string;
   last_seen_at?: string;
   created_at: string;
   approved_at?: string;
   approved_by?: string;
+}
+
+export interface CourierLiveLocation {
+  courier_id: string;
+  lat: number;
+  lng: number;
+  heading?: number;
+  speed_kmh?: number;
+  accuracy_meters?: number;
+  is_background?: boolean;
+  recorded_at: string;
+  updated_at: string;
 }
 
 export type OrderStatus = 
@@ -146,6 +160,8 @@ export interface Order {
   courier_phone?: string;
   courier_lat?: number;
   courier_lng?: number;
+  courier_heading?: number;
+  courier_speed_kmh?: number;
   courier_location_updated_at?: string;
 
   // Statuts et dates

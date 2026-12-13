@@ -257,3 +257,207 @@ export function formatCoordinatesLabel(point?: Partial<GeoPoint> | null): string
   if (!point || !isValidCoordinatePair(point.lat, point.lng)) return null;
   return `${Number(point.lat).toFixed(4)}, ${Number(point.lng).toFixed(4)}`;
 }
+
+export const MALI_GEO_BOUNDS = {
+  minLat: 10.0,
+  maxLat: 26.0,
+  minLng: -13.0,
+  maxLng: 5.0,
+};
+
+export function isWithinMaliBounds(lat: unknown, lng: unknown): boolean {
+  if (!isValidCoordinatePair(lat, lng)) return false;
+  const numLat = Number(lat);
+  const numLng = Number(lng);
+  return (
+    numLat >= MALI_GEO_BOUNDS.minLat &&
+    numLat <= MALI_GEO_BOUNDS.maxLat &&
+    numLng >= MALI_GEO_BOUNDS.minLng &&
+    numLng <= MALI_GEO_BOUNDS.maxLng
+  );
+}
+
+export function interpolateCoordinates(from: GeoPoint, to: GeoPoint, t: number): GeoPoint {
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(t) ? t : 1));
+  return {
+    lat: from.lat + (to.lat - from.lat) * clamped,
+    lng: from.lng + (to.lng - from.lng) * clamped,
+  };
+}
+
+export function computeBearingDegrees(from: GeoPoint, to: GeoPoint): number {
+  if (
+    !isValidCoordinatePair(from.lat, from.lng) ||
+    !isValidCoordinatePair(to.lat, to.lng)
+  ) {
+    return 0;
+  }
+  const dLat = to.lat - from.lat;
+  const dLng = to.lng - from.lng;
+  if (Math.abs(dLat) < 1e-7 && Math.abs(dLng) < 1e-7) {
+    return 0;
+  }
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const toDeg = (rad: number) => (rad * 180) / Math.PI;
+  const phi1 = toRad(from.lat);
+  const phi2 = toRad(to.lat);
+  const deltaLambda = toRad(dLng);
+  const y = Math.sin(deltaLambda) * Math.cos(phi2);
+  const x =
+    Math.cos(phi1) * Math.sin(phi2) -
+    Math.sin(phi1) * Math.cos(phi2) * Math.cos(deltaLambda);
+  const theta = Math.atan2(y, x);
+  return Math.round(((toDeg(theta) + 360) % 360) * 10) / 10;
+}
+
+export interface GpsTelemetrySampleInput {
+  lat: number;
+  lng: number;
+  heading?: number | null;
+  speedKmh?: number | null;
+  accuracyMeters?: number | null;
+  recordedAt?: string | number | null;
+  isBackground?: boolean;
+}
+
+export interface TelemetryValidationResult {
+  valid: boolean;
+  reason?: string;
+  sanitized?: {
+    lat: number;
+    lng: number;
+    heading?: number;
+    speedKmh?: number;
+    accuracyMeters?: number;
+    recordedAt: string;
+    isBackground: boolean;
+  };
+}
+
+export function validateTelemetrySample(
+  sample: GpsTelemetrySampleInput,
+  previous?: { lat: number; lng: number; recordedAt: string; accuracyMeters?: number } | null,
+  nowMs: number = Date.now()
+): TelemetryValidationResult {
+  const lat = Number(sample.lat);
+  const lng = Number(sample.lng);
+
+  if (!isValidCoordinatePair(lat, lng)) {
+    return { valid: false, reason: 'INVALID_COORDINATES' };
+  }
+
+  if (!isWithinMaliBounds(lat, lng)) {
+    return { valid: false, reason: 'OUT_OF_SERVICE_BOUNDS' };
+  }
+
+  const rawAccuracy =
+    sample.accuracyMeters === undefined || sample.accuracyMeters === null
+      ? undefined
+      : Number(sample.accuracyMeters);
+  if (rawAccuracy !== undefined) {
+    if (!Number.isFinite(rawAccuracy) || rawAccuracy < 0 || rawAccuracy > 2000) {
+      return { valid: false, reason: 'INVALID_ACCURACY' };
+    }
+  }
+
+  const rawSpeed =
+    sample.speedKmh === undefined || sample.speedKmh === null
+      ? undefined
+      : Number(sample.speedKmh);
+  if (rawSpeed !== undefined) {
+    if (!Number.isFinite(rawSpeed) || rawSpeed < 0 || rawSpeed > 180) {
+      return { valid: false, reason: 'UNREALISTIC_SPEED' };
+    }
+  }
+
+  let normalizedHeading: number | undefined;
+  if (sample.heading !== undefined && sample.heading !== null) {
+    const h = Number(sample.heading);
+    if (!Number.isFinite(h) || h < 0 || h > 360) {
+      return { valid: false, reason: 'INVALID_HEADING' };
+    }
+    normalizedHeading = Math.round((h % 360) * 10) / 10;
+  }
+
+  let recordedMs = nowMs;
+  if (sample.recordedAt !== undefined && sample.recordedAt !== null && sample.recordedAt !== '') {
+    const parsed =
+      typeof sample.recordedAt === 'number'
+        ? sample.recordedAt
+        : Date.parse(String(sample.recordedAt));
+    if (!Number.isFinite(parsed)) {
+      return { valid: false, reason: 'INVALID_TIMESTAMP' };
+    }
+    // Reject samples stamped more than 60 seconds in the future
+    if (parsed - nowMs > 60_000) {
+      return { valid: false, reason: 'FUTURE_TIMESTAMP' };
+    }
+    // Reject stale replay older than 24 hours
+    if (nowMs - parsed > 24 * 60 * 60 * 1000) {
+      return { valid: false, reason: 'STALE_TIMESTAMP' };
+    }
+    recordedMs = parsed;
+  }
+
+  // Anti-spoofing velocity check between consecutive high-accuracy fixes
+  if (previous && isValidCoordinatePair(previous.lat, previous.lng)) {
+    const prevMs = Date.parse(previous.recordedAt);
+    if (Number.isFinite(prevMs) && recordedMs > prevMs) {
+      const dtSec = (recordedMs - prevMs) / 1000;
+      const bothAccurate =
+        (rawAccuracy === undefined || rawAccuracy <= 150) &&
+        (previous.accuracyMeters === undefined || previous.accuracyMeters <= 150);
+      if (bothAccurate && dtSec >= 2 && dtSec <= 3600) {
+        const distKm = haversineDistanceKm({ lat: previous.lat, lng: previous.lng }, { lat, lng });
+        const impliedSpeedKmh = distKm / (dtSec / 3600);
+        if (impliedSpeedKmh > 220 && distKm > 0.5) {
+          return { valid: false, reason: 'IMPLAUSIBLE_TELEPORT' };
+        }
+      }
+    }
+  }
+
+  return {
+    valid: true,
+    sanitized: {
+      lat: Number(lat.toFixed(6)),
+      lng: Number(lng.toFixed(6)),
+      ...(normalizedHeading !== undefined ? { heading: normalizedHeading } : {}),
+      ...(rawSpeed !== undefined ? { speedKmh: Math.round(rawSpeed * 10) / 10 } : {}),
+      ...(rawAccuracy !== undefined ? { accuracyMeters: Math.round(rawAccuracy) } : {}),
+      recordedAt: new Date(recordedMs).toISOString(),
+      isBackground: Boolean(sample.isBackground),
+    },
+  };
+}
+
+export function shouldRecomputeRoute(params: {
+  lastCoords: GeoPoint | null;
+  currentCoords: GeoPoint;
+  lastComputedAtMs: number;
+  nowMs?: number;
+  minDistanceMeters?: number;
+  minIntervalMs?: number;
+}): boolean {
+  const {
+    lastCoords,
+    currentCoords,
+    lastComputedAtMs,
+    nowMs = Date.now(),
+    minDistanceMeters = 150,
+    minIntervalMs = 45_000,
+  } = params;
+
+  if (!lastCoords || lastComputedAtMs <= 0) {
+    return true;
+  }
+
+  const elapsedMs = nowMs - lastComputedAtMs;
+  if (elapsedMs < minIntervalMs) {
+    return false;
+  }
+
+  const movedMeters = haversineDistanceKm(lastCoords, currentCoords) * 1000;
+  return movedMeters >= minDistanceMeters;
+}
+

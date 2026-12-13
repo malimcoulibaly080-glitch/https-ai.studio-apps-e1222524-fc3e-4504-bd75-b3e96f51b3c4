@@ -15,6 +15,8 @@ import {
   isValidCoordinatePair,
 } from '../../lib/geolocation';
 import { useMaps } from '../../context/MapsContext';
+import { apiFetch } from '../../lib/apiClient';
+import { requestCurrentGpsPosition } from '../../lib/nativeGps';
 import {
   MapPin,
   Crosshair,
@@ -229,7 +231,7 @@ export const BamakoLocationPickerModal: React.FC<BamakoLocationPickerModalProps>
       const localFallback = inferCommuneFromCoordinates(coords.lat, coords.lng);
 
       try {
-        const res = await fetch('/api/maps/reverse-geocode', {
+        const res = await apiFetch('/api/maps/reverse-geocode', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ lat: coords.lat, lng: coords.lng }),
@@ -271,34 +273,28 @@ export const BamakoLocationPickerModal: React.FC<BamakoLocationPickerModalProps>
     [reportQuotaExceeded]
   );
 
-  const handleUseCurrentGps = () => {
+  const handleUseCurrentGps = async () => {
     setGeoMessage(null);
-    if (!navigator.geolocation) {
-      setGeoMessage('La géolocalisation GPS n’est pas supportée sur ce navigateur.');
-      return;
-    }
-
     setIsLocatingGps(true);
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        const coords = {
-          lat: Number(pos.coords.latitude.toFixed(6)),
-          lng: Number(pos.coords.longitude.toFixed(6)),
-        };
-        await reverseGeocodeCoordinates(coords);
-        setGeoMessage(`Position GPS détectée (précision ~${Math.round(pos.coords.accuracy || 20)} m).`);
-        setIsLocatingGps(false);
-      },
-      (err) => {
-        setIsLocatingGps(false);
-        if (err.code === err.PERMISSION_DENIED) {
-          setGeoMessage('Autorisation GPS refusée. Vous pouvez cliquer directement sur la carte ou choisir un quartier.');
-        } else {
-          setGeoMessage('Signal GPS indisponible pour le moment. Sélectionnez le point sur la carte ci-dessous.');
-        }
-      },
-      { enableHighAccuracy: true, timeout: 10000, maximumAge: 15000 }
-    );
+    try {
+      const gpsRes = await requestCurrentGpsPosition();
+      if (!gpsRes.ok || !gpsRes.point) {
+        setGeoMessage(
+          gpsRes.errorMessage ||
+            'Signal GPS indisponible pour le moment. Sélectionnez le point sur la carte ci-dessous.'
+        );
+        return;
+      }
+      const coords = {
+        lat: Number(gpsRes.point.lat.toFixed(6)),
+        lng: Number(gpsRes.point.lng.toFixed(6)),
+      };
+      await reverseGeocodeCoordinates(coords);
+      const acc = gpsRes.point.accuracyMeters ? ` (précision ~${gpsRes.point.accuracyMeters} m)` : '';
+      setGeoMessage(`Position GPS détectée${acc}.`);
+    } finally {
+      setIsLocatingGps(false);
+    }
   };
 
   if (!isOpen) return null;

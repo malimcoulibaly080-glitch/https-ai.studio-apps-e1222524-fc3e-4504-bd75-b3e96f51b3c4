@@ -47,6 +47,8 @@ import {
   haversineDistanceKm,
   inferCommuneFromCoordinates,
   isValidCoordinatePair,
+  isWithinMaliBounds,
+  validateTelemetrySample,
 } from './src/lib/geolocation.ts';
 import {
   evaluateAccountCompliance,
@@ -73,7 +75,6 @@ import {
   type ParsedZomloaDeliveryEvent,
 } from './src/lib/zomloaWebhook.ts';
 import {
-  buildPayDunyaInvoicePayload,
   resolvePayDunyaConfig,
   verifyPayDunyaIpnSignature,
 } from './src/lib/paydunya.ts';
@@ -170,9 +171,21 @@ function resolveTrustedHosts(req: Request): Set<string> {
   return hosts;
 }
 
+const TRUSTED_NATIVE_ORIGINS = new Set([
+  'capacitor://localhost',
+  'ionic://localhost',
+  'http://localhost',
+  'https://localhost',
+]);
+
 function isTrustedRequestOrigin(req: Request, originHeader: string): boolean {
   try {
-    const originHost = new URL(originHeader).host.toLowerCase();
+    const parsed = new URL(originHeader);
+    const normalizedOrigin = `${parsed.protocol}//${parsed.host}`.toLowerCase();
+    if (TRUSTED_NATIVE_ORIGINS.has(normalizedOrigin)) {
+      return true;
+    }
+    const originHost = parsed.host.toLowerCase();
     return resolveTrustedHosts(req).has(originHost);
   } catch {
     return false;
@@ -211,6 +224,7 @@ app.use((req: Request, res: Response, next) => {
 // -----------------------------------------------------------------------------
 const loginRateLimiter = new LoginRateLimiter(5, 5 * 60 * 1000, 5 * 60 * 1000);
 const registerRateLimiter = new LoginRateLimiter(15, 10 * 60 * 1000, 10 * 60 * 1000);
+const trackingRateLimiter = new LoginRateLimiter(30, 60 * 1000, 2 * 60 * 1000);
 function resolveAuthTokenSecret(): string {
   if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16) {
     return process.env.SESSION_SECRET.trim();
@@ -800,19 +814,47 @@ const serverOrderGeoStore = new Map<
 >();
 const serverCourierLocationStore = new Map<
   string,
-  { lat: number; lng: number; heading?: number; speedKmh?: number; accuracyMeters?: number; updated_at: string }
+  {
+    lat: number;
+    lng: number;
+    heading?: number;
+    speedKmh?: number;
+    accuracyMeters?: number;
+    isBackground?: boolean;
+    recordedAt?: string;
+    updated_at: string;
+  }
 >();
 
-function resolveGoogleMapsApiKey(): string {
-  const raw = (
-    process.env.VITE_GOOGLE_MAPS_API_KEY ||
-    process.env.GOOGLE_MAPS_API_KEY ||
-    ''
-  ).trim();
-  if (!raw || raw.startsWith('your-') || raw.startsWith('MY_') || raw.includes(' ')) {
+function sanitizeMapsKey(raw?: string): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || trimmed.startsWith('your-') || trimmed.startsWith('MY_') || trimmed.includes(' ')) {
     return '';
   }
-  return raw;
+  return trimmed;
+}
+
+function resolveGoogleMapsBrowserKey(): string {
+  return (
+    sanitizeMapsKey(process.env.VITE_GOOGLE_MAPS_API_KEY) ||
+    sanitizeMapsKey(process.env.GOOGLE_MAPS_API_KEY)
+  );
+}
+
+function resolveGoogleMapsServerKey(): string {
+  return (
+    sanitizeMapsKey(process.env.GOOGLE_MAPS_SERVER_KEY) ||
+    sanitizeMapsKey(process.env.GOOGLE_MAPS_API_KEY) ||
+    sanitizeMapsKey(process.env.VITE_GOOGLE_MAPS_API_KEY)
+  );
+}
+
+function resolveGoogleMapsMapId(): string {
+  const custom = String(process.env.GOOGLE_MAPS_MAP_ID || process.env.VITE_GOOGLE_MAPS_MAP_ID || '').trim();
+  if (!custom || custom.startsWith('your-') || custom.startsWith('MY_')) {
+    return 'DEMO_MAP_ID';
+  }
+  return custom;
 }
 
 function enrichCourierWithGeo<T extends Record<string, any>>(courier: T): T {
@@ -822,9 +864,11 @@ function enrichCourierWithGeo<T extends Record<string, any>>(courier: T): T {
   if (!loc) return courier;
   return {
     ...courier,
-    current_lat: courier.current_lat ?? loc.lat,
-    current_lng: courier.current_lng ?? loc.lng,
-    last_location_at: courier.last_location_at ?? loc.updated_at,
+    current_lat: loc.lat ?? courier.current_lat,
+    current_lng: loc.lng ?? courier.current_lng,
+    last_location_at: loc.updated_at ?? courier.last_location_at,
+    ...(loc.heading !== undefined ? { current_heading: loc.heading } : {}),
+    ...(loc.speedKmh !== undefined ? { current_speed_kmh: loc.speedKmh } : {}),
   };
 }
 
@@ -867,6 +911,8 @@ function enrichOrderWithGeo<T extends Record<string, any>>(order: T): T {
       ? {
           courier_lat: courierLoc.lat,
           courier_lng: courierLoc.lng,
+          courier_heading: courierLoc.heading,
+          courier_speed_kmh: courierLoc.speedKmh,
           courier_location_updated_at: courierLoc.updated_at,
         }
       : {}),
@@ -1058,12 +1104,17 @@ app.get('/api/health', (_req: Request, res: Response) => {
 // -----------------------------------------------------------------------------
 // GOOGLE MAPS PLATFORM & GÉOLOCALISATION BAMAKO (Proxy sécurisé sans exposition CORS)
 // -----------------------------------------------------------------------------
+const MAPS_ROUTE_CACHE_TTL_MS = 45_000;
+const MAPS_GEOCODE_CACHE_TTL_MS = 10 * 60 * 1000;
+const mapsRouteCache = new Map<string, { payload: Record<string, any>; expiresAt: number }>();
+const mapsGeocodeCache = new Map<string, { payload: Record<string, any>; expiresAt: number }>();
+
 app.get('/api/maps/config', (_req: Request, res: Response) => {
-  const apiKey = resolveGoogleMapsApiKey();
+  const apiKey = resolveGoogleMapsBrowserKey();
   res.status(200).json({
     configured: Boolean(apiKey),
     apiKey,
-    mapId: 'DEMO_MAP_ID',
+    mapId: resolveGoogleMapsMapId(),
     region: 'ML',
     language: 'fr',
   });
@@ -1078,8 +1129,15 @@ app.post('/api/maps/reverse-geocode', async (req: Request, res: Response) => {
     return;
   }
 
+  const cacheKey = `${lat.toFixed(4)}:${lng.toFixed(4)}`;
+  const cached = mapsGeocodeCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    res.status(200).json({ ...cached.payload, cached: true });
+    return;
+  }
+
   const fallbackZone = inferCommuneFromCoordinates(lat, lng);
-  const apiKey = resolveGoogleMapsApiKey();
+  const apiKey = resolveGoogleMapsServerKey();
 
   if (!apiKey) {
     res.status(200).json({
@@ -1161,7 +1219,7 @@ app.post('/api/maps/reverse-geocode', async (req: Request, res: Response) => {
       { lat, lng }
     );
 
-    res.status(200).json({
+    const resultPayload = {
       success: true,
       source: 'google-geocoding-v4',
       quotaExceeded: false,
@@ -1171,7 +1229,12 @@ app.post('/api/maps/reverse-geocode', async (req: Request, res: Response) => {
       quartier: parsed.quartier,
       formattedAddress: parsed.formattedAddress,
       plusCode: top?.plusCode?.compoundCode || payload?.plusCode?.compoundCode || undefined,
+    };
+    mapsGeocodeCache.set(cacheKey, {
+      payload: resultPayload,
+      expiresAt: Date.now() + MAPS_GEOCODE_CACHE_TTL_MS,
     });
+    res.status(200).json(resultPayload);
   } catch {
     res.status(200).json({
       success: true,
@@ -1197,13 +1260,20 @@ app.post('/api/maps/route-estimate', async (req: Request, res: Response) => {
     return;
   }
 
+  const routeCacheKey = `${travelMode}:${originLat.toFixed(3)},${originLng.toFixed(3)}->${destLat.toFixed(3)},${destLng.toFixed(3)}`;
+  const cachedRoute = mapsRouteCache.get(routeCacheKey);
+  if (cachedRoute && cachedRoute.expiresAt > Date.now()) {
+    res.status(200).json({ ...cachedRoute.payload, cached: true });
+    return;
+  }
+
   const haversineKm = haversineDistanceKm(
     { lat: originLat, lng: originLng },
     { lat: destLat, lng: destLng }
   );
   const fallbackEta = calculateHaversineEtaMinutes(haversineKm);
 
-  const apiKey = resolveGoogleMapsApiKey();
+  const apiKey = resolveGoogleMapsServerKey();
   if (!apiKey) {
     res.status(200).json({
       success: true,
@@ -1233,7 +1303,7 @@ app.post('/api/maps/route-estimate', async (req: Request, res: Response) => {
           location: { latLng: { latitude: destLat, longitude: destLng } },
         },
         travelMode,
-        routingPreference: travelMode === 'TWO_WHEELER' ? 'TRAFFIC_AWARE' : 'TRAFFIC_AWARE',
+        routingPreference: 'TRAFFIC_AWARE',
         languageCode: 'fr',
         regionCode: 'ML',
       }),
@@ -1269,14 +1339,24 @@ app.post('/api/maps/route-estimate', async (req: Request, res: Response) => {
     const secStr = String(route.duration || '0s').replace(/s$/i, '');
     const durationSec = Number(secStr) || 0;
 
-    res.status(200).json({
+    const resultPayload = {
       success: true,
       source: 'google-routes-v2',
       distanceKm: meters > 0 ? Math.round((meters / 1000) * 10) / 10 : haversineKm,
       durationMin: durationSec > 0 ? Math.max(5, Math.round(durationSec / 60)) : fallbackEta,
       encodedPolyline: route.polyline?.encodedPolyline || null,
       quotaExceeded: false,
+    };
+
+    if (mapsRouteCache.size > 400) {
+      mapsRouteCache.clear();
+    }
+    mapsRouteCache.set(routeCacheKey, {
+      payload: resultPayload,
+      expiresAt: Date.now() + MAPS_ROUTE_CACHE_TTL_MS,
     });
+
+    res.status(200).json(resultPayload);
   } catch {
     res.status(200).json({
       success: true,
@@ -1652,7 +1732,7 @@ app.get('/api/auth/me', async (req: Request, res: Response) => {
 // -----------------------------------------------------------------------------
 app.get('/api/payments/status', (_req: Request, res: Response) => {
   res.json({
-    supportedMethods: ['Orange Money Mali', 'Espèces à la livraison (COD)'],
+    supportedMethods: ['Espèces à la livraison (COD)'],
   });
 });
 
@@ -4980,6 +5060,41 @@ app.get('/api/data/bootstrap', async (req: Request, res: Response) => {
       ]);
 
       const courierRows = courRes.data || [];
+      let liveLocations: any[] = [];
+      try {
+        const { data: liveData } = await supabaseAdmin
+          .from('courier_live_locations')
+          .select('courier_id, lat, lng, heading, speed_kmh, accuracy_meters, is_background, recorded_at, updated_at');
+        if (Array.isArray(liveData)) {
+          liveLocations = liveData;
+          for (const loc of liveData) {
+            if (loc?.courier_id && isValidCoordinatePair(loc.lat, loc.lng)) {
+              serverCourierLocationStore.set(String(loc.courier_id), {
+                lat: Number(loc.lat),
+                lng: Number(loc.lng),
+                heading: typeof loc.heading === 'number' ? loc.heading : undefined,
+                speedKmh: typeof loc.speed_kmh === 'number' ? loc.speed_kmh : undefined,
+                accuracyMeters: typeof loc.accuracy_meters === 'number' ? loc.accuracy_meters : undefined,
+                isBackground: Boolean(loc.is_background),
+                recordedAt: loc.recorded_at || loc.updated_at,
+                updated_at: loc.updated_at || loc.recorded_at || new Date().toISOString(),
+              });
+            }
+          }
+        }
+      } catch {
+        // Table courier_live_locations optional until migration 12 is executed
+      }
+      for (const c of courierRows) {
+        if (!serverCourierLocationStore.has(String(c.id)) && isValidCoordinatePair(c.current_lat, c.current_lng)) {
+          serverCourierLocationStore.set(String(c.id), {
+            lat: Number(c.current_lat),
+            lng: Number(c.current_lng),
+            updated_at: c.last_location_at || new Date().toISOString(),
+          });
+        }
+      }
+
       const fallbackInfoReq = courierRows.filter(
         (c: any) =>
           c.status === 'info_requise' ||
@@ -4995,6 +5110,7 @@ app.get('/api/data/bootstrap', async (req: Request, res: Response) => {
         clients: cRes.data || [],
         couriers: courierRows.map((c: any) => enrichCourierWithGeo(c)),
         orders: (oRes.data || []).map((o: any) => enrichOrderWithGeo(o)),
+        liveLocations,
         payments: pRes.data || [],
         expenses: eRes.data || [],
         notifications: nRes.data || [],
@@ -5035,7 +5151,31 @@ app.get('/api/data/bootstrap', async (req: Request, res: Response) => {
 
       let courierOrders: any[] = [];
       let courierPayments: any[] = [];
+      let myLiveLocations: any[] = [];
       if (myCourier) {
+        try {
+          const { data: selfLive } = await supabaseAdmin
+            .from('courier_live_locations')
+            .select('courier_id, lat, lng, heading, speed_kmh, accuracy_meters, is_background, recorded_at, updated_at')
+            .eq('courier_id', myCourier.id)
+            .maybeSingle();
+          if (selfLive && isValidCoordinatePair(selfLive.lat, selfLive.lng)) {
+            myLiveLocations = [selfLive];
+            serverCourierLocationStore.set(String(myCourier.id), {
+              lat: Number(selfLive.lat),
+              lng: Number(selfLive.lng),
+              heading: typeof selfLive.heading === 'number' ? selfLive.heading : undefined,
+              speedKmh: typeof selfLive.speed_kmh === 'number' ? selfLive.speed_kmh : undefined,
+              accuracyMeters: typeof selfLive.accuracy_meters === 'number' ? selfLive.accuracy_meters : undefined,
+              isBackground: Boolean(selfLive.is_background),
+              recordedAt: selfLive.recorded_at || selfLive.updated_at,
+              updated_at: selfLive.updated_at || new Date().toISOString(),
+            });
+          }
+        } catch {
+          // Optional table until migration 12 is applied
+        }
+
         const isApproved = myCourier.status === 'approuve' && myCourier.is_active !== false;
         const { data: assignedOrders } = await supabaseAdmin
           .from('orders')
@@ -5085,6 +5225,7 @@ app.get('/api/data/bootstrap', async (req: Request, res: Response) => {
         clients: [],
         couriers: myCourier ? [enrichCourierWithGeo(myCourier)] : [],
         orders: courierOrders.map((o: any) => enrichOrderWithGeo(o)),
+        liveLocations: myLiveLocations,
         payments: courierPayments,
         expenses: [],
         notifications: myNotifs || [],
@@ -5102,7 +5243,68 @@ app.get('/api/data/bootstrap', async (req: Request, res: Response) => {
       supabaseAdmin.from('notifications').select('*').eq('user_id', u.id).order('created_at', { ascending: false }).limit(100),
     ]);
 
-    const myOrderIds = (myOrdersRes.data || []).map((o: any) => o.id);
+    const myOrdersList = myOrdersRes.data || [];
+    const activeAssignedCourierIds = Array.from(
+      new Set(
+        myOrdersList
+          .filter((o: any) =>
+            o.courier_id &&
+            ['livreur_affecte', 'recuperation_effectuee', 'en_livraison'].includes(String(o.status || ''))
+          )
+          .map((o: any) => String(o.courier_id))
+      )
+    );
+
+    let clientLiveLocations: any[] = [];
+    if (activeAssignedCourierIds.length > 0) {
+      try {
+        const { data: cLive } = await supabaseAdmin
+          .from('courier_live_locations')
+          .select('courier_id, lat, lng, heading, speed_kmh, accuracy_meters, is_background, recorded_at, updated_at')
+          .in('courier_id', activeAssignedCourierIds);
+        if (Array.isArray(cLive)) {
+          clientLiveLocations = cLive;
+          for (const loc of cLive) {
+            if (loc?.courier_id && isValidCoordinatePair(loc.lat, loc.lng)) {
+              serverCourierLocationStore.set(String(loc.courier_id), {
+                lat: Number(loc.lat),
+                lng: Number(loc.lng),
+                heading: typeof loc.heading === 'number' ? loc.heading : undefined,
+                speedKmh: typeof loc.speed_kmh === 'number' ? loc.speed_kmh : undefined,
+                accuracyMeters: typeof loc.accuracy_meters === 'number' ? loc.accuracy_meters : undefined,
+                isBackground: Boolean(loc.is_background),
+                recordedAt: loc.recorded_at || loc.updated_at,
+                updated_at: loc.updated_at || new Date().toISOString(),
+              });
+            }
+          }
+        }
+      } catch {
+        // Optional table until migration 12 is applied
+      }
+      // Fallback: check couriers table for active assigned courier if live table empty
+      if (clientLiveLocations.length === 0) {
+        try {
+          const { data: fallbackCours } = await supabaseAdmin
+            .from('couriers')
+            .select('id, current_lat, current_lng, last_location_at')
+            .in('id', activeAssignedCourierIds);
+          for (const fc of fallbackCours || []) {
+            if (fc?.id && isValidCoordinatePair(fc.current_lat, fc.current_lng)) {
+              serverCourierLocationStore.set(String(fc.id), {
+                lat: Number(fc.current_lat),
+                lng: Number(fc.current_lng),
+                updated_at: fc.last_location_at || new Date().toISOString(),
+              });
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    const myOrderIds = myOrdersList.map((o: any) => o.id);
     let myPayments: any[] = [];
     if (myOrderIds.length > 0) {
       const { data: pays } = await supabaseAdmin.from('payments').select('*').in('order_id', myOrderIds);
@@ -5115,7 +5317,8 @@ app.get('/api/data/bootstrap', async (req: Request, res: Response) => {
       clients: myClientRes.data || [],
       couriers: [],
       savedAddresses: myAddrRes.data || [],
-      orders: (myOrdersRes.data || []).map((o: any) => enrichOrderWithGeo(o)),
+      orders: myOrdersList.map((o: any) => enrichOrderWithGeo(o)),
+      liveLocations: clientLiveLocations,
       payments: myPayments,
       expenses: [],
       notifications: myNotifsRes.data || [],
@@ -5471,56 +5674,170 @@ app.post('/api/courier/location', async (req: Request, res: Response) => {
     return;
   }
 
-  const lat = Number(req.body?.lat);
-  const lng = Number(req.body?.lng);
-  if (!isValidCoordinatePair(lat, lng)) {
-    res.status(400).json({ success: false, error: 'Coordonnées GPS livreur invalides.' });
-    return;
-  }
-
-  const now = new Date().toISOString();
-  const payload = {
-    lat,
-    lng,
-    heading: Number.isFinite(Number(req.body?.heading)) ? Number(req.body.heading) : undefined,
-    speedKmh: Number.isFinite(Number(req.body?.speedKmh)) ? Number(req.body.speedKmh) : undefined,
-    accuracyMeters: Number.isFinite(Number(req.body?.accuracyMeters)) ? Number(req.body.accuracyMeters) : undefined,
-    updated_at: now,
-  };
-
-  serverCourierLocationStore.set(authCheck.user.id, payload);
-  if (authCheck.user.courierId) {
-    serverCourierLocationStore.set(authCheck.user.courierId, payload);
-  }
-
-  for (const c of serverCouriers.values()) {
-    if (c.user_id === authCheck.user.id || (authCheck.user.courierId && c.id === authCheck.user.courierId)) {
-      serverCourierLocationStore.set(c.id, payload);
-      c.current_lat = lat;
-      c.current_lng = lng;
-      c.last_location_at = now;
-    }
-  }
+  let resolvedCourierId = authCheck.user.courierId || '';
+  let resolvedCourierStatus = authCheck.user.courierStatus || '';
+  let resolvedActiveOrderId: string | null = null;
+  let courierIsActive = true;
 
   if (authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin()) {
     try {
       const supabaseAdmin = createAdminClient();
       const { data: courierRow } = await supabaseAdmin
         .from('couriers')
-        .select('id')
+        .select('id, status, is_active')
         .eq('user_id', authCheck.user.id)
         .maybeSingle();
-      if (courierRow?.id) {
-        serverCourierLocationStore.set(courierRow.id, payload);
-        try {
-          await supabaseAdmin
-            .from('couriers')
-            .update({ current_lat: lat, current_lng: lng, last_location_at: now } as any)
-            .eq('id', courierRow.id);
-        } catch {
-          // ignore if optional GPS columns not yet added in Supabase
-        }
+      if (courierRow) {
+        resolvedCourierId = courierRow.id;
+        resolvedCourierStatus = courierRow.status;
+        courierIsActive = courierRow.is_active !== false;
+        const { data: activeOrd } = await supabaseAdmin
+          .from('orders')
+          .select('id')
+          .eq('courier_id', courierRow.id)
+          .in('status', ['livreur_affecte', 'recuperation_effectuee', 'en_livraison'])
+          .order('updated_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        resolvedActiveOrderId = activeOrd?.id || null;
       }
+    } catch {
+      // ignore transient Supabase check failure
+    }
+  } else {
+    for (const c of serverCouriers.values()) {
+      if (c.user_id === authCheck.user.id || (resolvedCourierId && c.id === resolvedCourierId)) {
+        resolvedCourierId = c.id;
+        resolvedCourierStatus = c.status;
+        courierIsActive = c.is_active !== false;
+        break;
+      }
+    }
+    for (const o of serverOrders.values()) {
+      if (
+        o.courier_id === resolvedCourierId &&
+        ['livreur_affecte', 'recuperation_effectuee', 'en_livraison'].includes(o.status)
+      ) {
+        resolvedActiveOrderId = o.id;
+        break;
+      }
+    }
+  }
+
+  if (resolvedCourierStatus && (resolvedCourierStatus !== 'approuve' || !courierIsActive)) {
+    res.status(403).json({
+      success: false,
+      error_code: 'COURIER_NOT_APPROVED',
+      error: 'Seul un livreur approuvé et actif peut émettre sa position GPS.',
+    });
+    return;
+  }
+
+  const prevSample =
+    (resolvedCourierId ? serverCourierLocationStore.get(resolvedCourierId) : undefined) ||
+    serverCourierLocationStore.get(authCheck.user.id);
+
+  const validation = validateTelemetrySample(
+    {
+      lat: Number(req.body?.lat),
+      lng: Number(req.body?.lng),
+      heading: req.body?.heading,
+      speedKmh: req.body?.speedKmh,
+      accuracyMeters: req.body?.accuracyMeters,
+      recordedAt: req.body?.recordedAt,
+      isBackground: req.body?.isBackground,
+    },
+    prevSample
+      ? {
+          lat: prevSample.lat,
+          lng: prevSample.lng,
+          recordedAt: prevSample.recordedAt || prevSample.updated_at,
+          accuracyMeters: prevSample.accuracyMeters,
+        }
+      : null
+  );
+
+  if (!validation.valid || !validation.sanitized) {
+    const code = validation.reason || 'INVALID_TELEMETRY';
+    res.status(400).json({
+      success: false,
+      error_code: code,
+      error:
+        code === 'OUT_OF_SERVICE_BOUNDS'
+          ? 'Coordonnées GPS hors zone de service Mali.'
+          : code === 'IMPLAUSIBLE_TELEPORT'
+          ? 'Déplacement GPS incohérent rejeté (anti-spoofing).'
+          : 'Télémétrie GPS livreur invalide.',
+    });
+    return;
+  }
+
+  const s = validation.sanitized;
+  const now = new Date().toISOString();
+  const payload = {
+    lat: s.lat,
+    lng: s.lng,
+    heading: s.heading,
+    speedKmh: s.speedKmh,
+    accuracyMeters: s.accuracyMeters,
+    isBackground: s.isBackground,
+    recordedAt: s.recordedAt,
+    updated_at: now,
+  };
+
+  serverCourierLocationStore.set(authCheck.user.id, payload);
+  if (resolvedCourierId) {
+    serverCourierLocationStore.set(resolvedCourierId, payload);
+  }
+
+  for (const c of serverCouriers.values()) {
+    if (c.user_id === authCheck.user.id || (resolvedCourierId && c.id === resolvedCourierId)) {
+      serverCourierLocationStore.set(c.id, payload);
+      c.current_lat = s.lat;
+      c.current_lng = s.lng;
+      c.last_location_at = now;
+    }
+  }
+
+  if (authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin() && resolvedCourierId) {
+    try {
+      const supabaseAdmin = createAdminClient();
+      const { error: liveErr } = await supabaseAdmin.from('courier_live_locations').upsert(
+        {
+          courier_id: resolvedCourierId,
+          lat: s.lat,
+          lng: s.lng,
+          heading: s.heading ?? null,
+          speed_kmh: s.speedKmh ?? null,
+          accuracy_meters: s.accuracyMeters ?? null,
+          is_background: s.isBackground,
+          recorded_at: s.recordedAt,
+          updated_at: now,
+        } as any,
+        { onConflict: 'courier_id' }
+      );
+      if (!liveErr) {
+        await supabaseAdmin
+          .from('courier_location_history')
+          .insert({
+            courier_id: resolvedCourierId,
+            order_id: resolvedActiveOrderId,
+            lat: s.lat,
+            lng: s.lng,
+            heading: s.heading ?? null,
+            speed_kmh: s.speedKmh ?? null,
+            accuracy_meters: s.accuracyMeters ?? null,
+            is_background: s.isBackground,
+            recorded_at: s.recordedAt,
+          } as any)
+          .then(() => {}, () => {});
+      }
+
+      await supabaseAdmin
+        .from('couriers')
+        .update({ current_lat: s.lat, current_lng: s.lng, last_location_at: now } as any)
+        .eq('id', resolvedCourierId)
+        .then(() => {}, () => {});
     } catch {
       // ignore transient Supabase check failure
     }
@@ -5528,9 +5845,189 @@ app.post('/api/courier/location', async (req: Request, res: Response) => {
 
   res.status(200).json({
     success: true,
-    lat,
-    lng,
+    courierId: resolvedCourierId || undefined,
+    lat: s.lat,
+    lng: s.lng,
+    heading: s.heading,
+    speedKmh: s.speedKmh,
+    accuracyMeters: s.accuracyMeters,
+    recordedAt: s.recordedAt,
     updated_at: now,
+  });
+});
+
+app.post('/api/courier/location/batch', async (req: Request, res: Response) => {
+  const authCheck = await authenticateRequest(req);
+  if (!authCheck.user) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+  if (authCheck.user.role !== 'livreur') {
+    res.status(403).json({ success: false, error: 'Synchronisation GPS réservée aux livreurs.' });
+    return;
+  }
+
+  const rawPoints = Array.isArray(req.body?.points) ? req.body.points : [];
+  if (rawPoints.length === 0 || rawPoints.length > 100) {
+    res.status(400).json({ success: false, error: 'Lot GPS invalide (1 à 100 points requis).' });
+    return;
+  }
+
+  let resolvedCourierId = authCheck.user.courierId || '';
+  let resolvedCourierStatus = authCheck.user.courierStatus || '';
+  let courierIsActive = true;
+
+  if (authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin()) {
+    try {
+      const supabaseAdmin = createAdminClient();
+      const { data: courierRow } = await supabaseAdmin
+        .from('couriers')
+        .select('id, status, is_active')
+        .eq('user_id', authCheck.user.id)
+        .maybeSingle();
+      if (courierRow) {
+        resolvedCourierId = courierRow.id;
+        resolvedCourierStatus = courierRow.status;
+        courierIsActive = courierRow.is_active !== false;
+      }
+    } catch {
+      // ignore
+    }
+  } else {
+    for (const c of serverCouriers.values()) {
+      if (c.user_id === authCheck.user.id || (resolvedCourierId && c.id === resolvedCourierId)) {
+        resolvedCourierId = c.id;
+        resolvedCourierStatus = c.status;
+        courierIsActive = c.is_active !== false;
+        break;
+      }
+    }
+  }
+
+  if (resolvedCourierStatus && (resolvedCourierStatus !== 'approuve' || !courierIsActive)) {
+    res.status(403).json({
+      success: false,
+      error_code: 'COURIER_NOT_APPROVED',
+      error: 'Seul un livreur approuvé et actif peut synchroniser des positions GPS.',
+    });
+    return;
+  }
+
+  const sortedPoints = [...rawPoints].sort((a, b) => {
+    const ta = Date.parse(String(a?.recordedAt || 0)) || 0;
+    const tb = Date.parse(String(b?.recordedAt || 0)) || 0;
+    return ta - tb;
+  });
+
+  let prev =
+    (resolvedCourierId ? serverCourierLocationStore.get(resolvedCourierId) : undefined) ||
+    serverCourierLocationStore.get(authCheck.user.id);
+  const accepted: Array<NonNullable<ReturnType<typeof validateTelemetrySample>['sanitized']>> = [];
+
+  for (const pt of sortedPoints) {
+    const check = validateTelemetrySample(
+      {
+        lat: Number(pt?.lat),
+        lng: Number(pt?.lng),
+        heading: pt?.heading,
+        speedKmh: pt?.speedKmh,
+        accuracyMeters: pt?.accuracyMeters,
+        recordedAt: pt?.recordedAt,
+        isBackground: pt?.isBackground,
+      },
+      prev
+        ? {
+            lat: prev.lat,
+            lng: prev.lng,
+            recordedAt: prev.recordedAt || prev.updated_at,
+            accuracyMeters: prev.accuracyMeters,
+          }
+        : null
+    );
+    if (check.valid && check.sanitized) {
+      accepted.push(check.sanitized);
+      prev = {
+        lat: check.sanitized.lat,
+        lng: check.sanitized.lng,
+        heading: check.sanitized.heading,
+        speedKmh: check.sanitized.speedKmh,
+        accuracyMeters: check.sanitized.accuracyMeters,
+        isBackground: check.sanitized.isBackground,
+        recordedAt: check.sanitized.recordedAt,
+        updated_at: new Date().toISOString(),
+      };
+    }
+  }
+
+  if (accepted.length === 0) {
+    res.status(400).json({ success: false, error: 'Aucun point GPS valide dans le lot.' });
+    return;
+  }
+
+  const latest = accepted[accepted.length - 1];
+  const now = new Date().toISOString();
+  const latestPayload = {
+    lat: latest.lat,
+    lng: latest.lng,
+    heading: latest.heading,
+    speedKmh: latest.speedKmh,
+    accuracyMeters: latest.accuracyMeters,
+    isBackground: latest.isBackground,
+    recordedAt: latest.recordedAt,
+    updated_at: now,
+  };
+
+  serverCourierLocationStore.set(authCheck.user.id, latestPayload);
+  if (resolvedCourierId) serverCourierLocationStore.set(resolvedCourierId, latestPayload);
+
+  for (const c of serverCouriers.values()) {
+    if (c.user_id === authCheck.user.id || (resolvedCourierId && c.id === resolvedCourierId)) {
+      serverCourierLocationStore.set(c.id, latestPayload);
+      c.current_lat = latest.lat;
+      c.current_lng = latest.lng;
+      c.last_location_at = now;
+    }
+  }
+
+  if (authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin() && resolvedCourierId) {
+    try {
+      const supabaseAdmin = createAdminClient();
+      await supabaseAdmin.from('courier_live_locations').upsert(
+        {
+          courier_id: resolvedCourierId,
+          lat: latest.lat,
+          lng: latest.lng,
+          heading: latest.heading ?? null,
+          speed_kmh: latest.speedKmh ?? null,
+          accuracy_meters: latest.accuracyMeters ?? null,
+          is_background: latest.isBackground,
+          recorded_at: latest.recordedAt,
+          updated_at: now,
+        } as any,
+        { onConflict: 'courier_id' }
+      );
+      await supabaseAdmin.from('courier_location_history').insert(
+        accepted.map((a) => ({
+          courier_id: resolvedCourierId,
+          lat: a.lat,
+          lng: a.lng,
+          heading: a.heading ?? null,
+          speed_kmh: a.speedKmh ?? null,
+          accuracy_meters: a.accuracyMeters ?? null,
+          is_background: a.isBackground,
+          recorded_at: a.recordedAt,
+        })) as any
+      );
+    } catch {
+      // Optional table until migration 12 is executed
+    }
+  }
+
+  res.status(200).json({
+    success: true,
+    acceptedCount: accepted.length,
+    rejectedCount: sortedPoints.length - accepted.length,
+    latest: latestPayload,
   });
 });
 
@@ -5638,10 +6135,8 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
       },
     ],
     payment_status: 'en_attente' as const,
-    payment_method: (['especes', 'orange_money'].includes(b.payment_method)
-      ? b.payment_method
-      : 'especes') as ServerOrder['payment_method'],
-    payment_provider: (b.payment_method === 'especes' ? 'cash' : 'direct') as ServerOrder['payment_provider'],
+    payment_method: 'especes' as ServerOrder['payment_method'],
+    payment_provider: 'cash' as ServerOrder['payment_provider'],
     confirmation_code: otpCode,
     otp_code: otpCode,
     created_at: now,
@@ -6595,107 +7090,11 @@ app.post('/api/payments/create-invoice', async (req: Request, res: Response) => 
     return;
   }
 
-  const paydunyaCfg = resolvePayDunyaConfig(process.env);
-  if (!paydunyaCfg.configured) {
-    const walletState = await loadWalletDataForServer(
-      authCheck.user.authSource === 'supabase' ? 'supabase' : 'local'
-    );
-    const receiverNumber = walletState.policy.ownerOrangeMoneyNumber;
-    res.status(200).json({
-      success: true,
-      configured: false,
-      provider: 'direct',
-      ownerOrangeMoneyNumber: receiverNumber || undefined,
-      message: receiverNumber
-        ? `Transfert Orange Money direct vers ${receiverNumber} (Réf : ${orderRecord.tracking_number}).`
-        : 'Passerelle PayDunya non configurée côté serveur. Réglez par transfert Orange Money direct.',
-      instructions: receiverNumber
-        ? `Envoyez ${Number(orderRecord.delivery_fee_fcfa || 0).toLocaleString('fr-FR')} FCFA au ${receiverNumber} avec la référence ${orderRecord.tracking_number}.`
-        : 'Indiquez la référence de transaction à l’administrateur ou au livreur.',
-    });
-    return;
-  }
-
-  const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000').split(',')[0].trim();
-  const proto = isHttpsRequest(req) ? 'https' : 'http';
-  const baseOrigin =
-    process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL'
-      ? process.env.APP_URL.replace(/\/$/, '')
-      : `${proto}://${host}`;
-
-  const invoicePayload = buildPayDunyaInvoicePayload({
-    orderId: orderRecord.id,
-    trackingNumber: orderRecord.tracking_number,
-    amountFcfa: Number(orderRecord.delivery_fee_fcfa || 0),
-    clientName: orderRecord.client_name,
-    clientPhone: orderRecord.client_phone,
-    callbackUrl: `${baseOrigin}/api/payments/paydunya/ipn`,
-    returnUrl: `${baseOrigin}/?payment=success&tracking=${encodeURIComponent(orderRecord.tracking_number)}`,
-    cancelUrl: `${baseOrigin}/?payment=cancelled&tracking=${encodeURIComponent(orderRecord.tracking_number)}`,
+  res.status(410).json({
+    success: false,
+    disabled: true,
+    error: 'Le paiement Orange Money est désactivé. Toutes les livraisons sont réglées en espèces (COD).',
   });
-
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12_000);
-    let pdRes: globalThis.Response;
-    try {
-      pdRes = await fetch(`${paydunyaCfg.apiBaseUrl}/checkout-invoice/create`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'PAYDUNYA-MASTER-KEY': paydunyaCfg.masterKey,
-          'PAYDUNYA-PRIVATE-KEY': paydunyaCfg.privateKey,
-          'PAYDUNYA-TOKEN': paydunyaCfg.token,
-        },
-        body: JSON.stringify(invoicePayload),
-        signal: controller.signal,
-      });
-    } finally {
-      clearTimeout(timer);
-    }
-
-    const pdJson: any = await pdRes.json().catch(() => ({}));
-    if (!pdRes.ok || pdJson?.response_code !== '00' || !pdJson?.response_text) {
-      res.status(502).json({
-        success: false,
-        configured: true,
-        provider: 'paydunya',
-        error: pdJson?.description || 'Impossible d’initialiser le paiement Orange Money PayDunya.',
-      });
-      return;
-    }
-
-    const invoiceToken = String(pdJson.token || '');
-    const invoiceUrl = String(pdJson.response_text);
-
-    if (authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin()) {
-      const supabaseAdmin = createAdminClient();
-      await supabaseAdmin
-        .from('orders')
-        .update({
-          payment_provider: 'paydunya',
-          paydunya_invoice_token: invoiceToken,
-          paydunya_invoice_url: invoiceUrl,
-        })
-        .eq('id', orderRecord.id);
-    }
-
-    res.status(200).json({
-      success: true,
-      configured: true,
-      provider: 'paydunya',
-      token: invoiceToken,
-      paymentUrl: invoiceUrl,
-      message: 'Facture Orange Money PayDunya créée avec succès.',
-    });
-  } catch {
-    res.status(502).json({
-      success: false,
-      configured: true,
-      provider: 'paydunya',
-      error: 'Délai dépassé lors de la connexion à PayDunya.',
-    });
-  }
 });
 
 // Notification IPN PayDunya avec vérification cryptographique SHA-512
@@ -7402,7 +7801,7 @@ const ADMIN_DB_SCHEMA: Record<string, AdminTableMeta> = {
   payments: {
     table: 'payments',
     label: 'Paiements (payments)',
-    description: 'Encaissements espèces et Orange Money Mali.',
+    description: 'Encaissements en espèces à la livraison (COD).',
     columns: [
       { name: 'id', type: 'uuid' },
       { name: 'order_id', type: 'uuid', relation: 'orders.id' },
@@ -8614,6 +9013,15 @@ app.get('/api/admin/db/export-csv', async (req: Request, res: Response) => {
 // 9. Suivi public de colis (Données sanitizées sans OTP ni PII sensible)
 // -----------------------------------------------------------------------------
 app.get('/api/tracking/:code', async (req: Request, res: Response) => {
+  const clientIp = req.ip || 'unknown';
+  const trackThrottle = trackingRateLimiter.check(`track:${clientIp}`);
+  if (!trackThrottle.allowed) {
+    res.status(429).json({
+      error: `Trop de requêtes de suivi. Réessayez dans ${trackThrottle.retryAfterSeconds}s.`,
+    });
+    return;
+  }
+
   const { code } = req.params;
   if (!code) {
     res.status(400).json({ error: 'Code de suivi requis' });
@@ -8633,7 +9041,7 @@ app.get('/api/tracking/:code', async (req: Request, res: Response) => {
       const supabaseAdmin = createAdminClient();
       const { data } = await supabaseAdmin
         .from('orders')
-        .select('id, tracking_number, status, courier_id, pickup_commune, pickup_quartier, delivery_commune, delivery_quartier, estimated_distance_km, estimated_duration_min, status_history')
+        .select('id, user_id, tracking_number, status, courier_id, pickup_commune, pickup_quartier, delivery_commune, delivery_quartier, estimated_distance_km, estimated_duration_min, status_history')
         .ilike('tracking_number', sanitized)
         .maybeSingle();
       if (data) matchedOrder = data;
@@ -8643,12 +9051,59 @@ app.get('/api/tracking/:code', async (req: Request, res: Response) => {
   }
 
   if (!matchedOrder) {
+    trackingRateLimiter.recordFailure(`track:${clientIp}`);
     res.json({
       trackingNumber: sanitized,
       found: false,
       checkedAt: new Date().toISOString(),
     });
     return;
+  }
+
+  // Only reveal live courier GPS coordinates if caller is authenticated & authorized for this order
+  let canViewLiveCourierGps = false;
+  if (req.headers.authorization?.startsWith('Bearer ')) {
+    const authCheck = await authenticateRequest(req);
+    if (authCheck.user) {
+      const u = authCheck.user;
+      if (['admin', 'gestionnaire', 'comptable'].includes(u.role)) {
+        canViewLiveCourierGps = true;
+      } else if (u.role === 'client' && matchedOrder.user_id && matchedOrder.user_id === u.id) {
+        canViewLiveCourierGps = true;
+      } else if (u.role === 'livreur' && matchedOrder.courier_id && u.courierId === matchedOrder.courier_id) {
+        canViewLiveCourierGps = true;
+      }
+    }
+  }
+
+  // Hydrate serverCourierLocationStore from DB if missing and authorized
+  if (
+    canViewLiveCourierGps &&
+    matchedOrder.courier_id &&
+    !serverCourierLocationStore.has(String(matchedOrder.courier_id)) &&
+    hasSupabaseServerAdmin()
+  ) {
+    try {
+      const supabaseAdmin = createAdminClient();
+      const { data: liveRow } = await supabaseAdmin
+        .from('courier_live_locations')
+        .select('courier_id, lat, lng, heading, speed_kmh, accuracy_meters, recorded_at, updated_at')
+        .eq('courier_id', matchedOrder.courier_id)
+        .maybeSingle();
+      if (liveRow && isValidCoordinatePair(liveRow.lat, liveRow.lng)) {
+        serverCourierLocationStore.set(String(matchedOrder.courier_id), {
+          lat: Number(liveRow.lat),
+          lng: Number(liveRow.lng),
+          heading: typeof liveRow.heading === 'number' ? liveRow.heading : undefined,
+          speedKmh: typeof liveRow.speed_kmh === 'number' ? liveRow.speed_kmh : undefined,
+          accuracyMeters: typeof liveRow.accuracy_meters === 'number' ? liveRow.accuracy_meters : undefined,
+          recordedAt: liveRow.recorded_at || liveRow.updated_at,
+          updated_at: liveRow.updated_at || new Date().toISOString(),
+        });
+      }
+    } catch {
+      // ignore if optional live table not migrated yet
+    }
   }
 
   const enriched = enrichOrderWithGeo(matchedOrder);
@@ -8665,9 +9120,18 @@ app.get('/api/tracking/:code', async (req: Request, res: Response) => {
     delivery_quartier: enriched.delivery_quartier,
     delivery_lat: enriched.delivery_lat,
     delivery_lng: enriched.delivery_lng,
-    courier_lat: enriched.courier_lat,
-    courier_lng: enriched.courier_lng,
-    courier_location_updated_at: enriched.courier_location_updated_at,
+    ...(canViewLiveCourierGps
+      ? {
+          courier_lat: enriched.courier_lat,
+          courier_lng: enriched.courier_lng,
+          courier_heading: enriched.courier_heading,
+          courier_speed_kmh: enriched.courier_speed_kmh,
+          courier_location_updated_at: enriched.courier_location_updated_at,
+          liveGpsRestricted: false,
+        }
+      : {
+          liveGpsRestricted: true,
+        }),
     estimated_distance_km: enriched.estimated_distance_km,
     estimated_duration_min: enriched.estimated_duration_min,
     status_history: Array.isArray(enriched.status_history) ? enriched.status_history : [],

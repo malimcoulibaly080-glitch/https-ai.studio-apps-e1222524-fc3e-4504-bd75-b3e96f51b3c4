@@ -29,7 +29,7 @@ export function buildFaqPrompt(filter: FaqFilter, customQuestion?: string): stri
       : filter === 'livreur'
       ? 'exclusivement les candidats livreurs et coursiers (inscription, pièces justificatives, validation admin, commission 80%)'
       : filter === 'tarifs'
-      ? 'exclusivement les tarifs en FCFA à Bamako et les modes de paiement (Orange Money Mali et espèces/COD)'
+      ? 'exclusivement les tarifs en FCFA à Bamako et le paiement en espèces à la livraison (COD)'
       : filter === 'securite'
       ? 'exclusivement la sécurité, le code OTP à 4 chiffres et la connexion automatique sécurisée'
       : 'les nouveaux clients et nouveaux livreurs de la plateforme';
@@ -41,7 +41,7 @@ export function buildFaqPrompt(filter: FaqFilter, customQuestion?: string): stri
     '- Tarifs indicatifs : 1 000 FCFA (intra-commune), 1 500 FCFA (inter-communes même rive), 2 000 FCFA (traversée du fleuve Niger), 3 000 FCFA (périphérie).',
     '- Remise sécurisée : un code OTP secret à 4 chiffres est remis au client/destinataire pour confirmer la livraison finale.',
     '- Suivi public : chaque colis possède un numéro BKO-YYYY-XXXX consultable sans compte dans « Suivi Public ».',
-    '- Paiements : Orange Money Mali ou espèces à la livraison (COD).',
+    '- Paiements : en espèces à la collecte ou à la livraison (COD).',
     '- Livreurs : inscription avec téléphone malien, véhicule, permis et pièce d’identité (NINA/Biométrique/Passeport/Permis) ; statut initial « En attente » jusqu’à validation par l’administrateur ; rémunération 80% de commission.',
     '- Connexion automatique : option sécurisée 30 jours pour Clients et Livreurs (jamais pour les admins).',
   ].join('\n');

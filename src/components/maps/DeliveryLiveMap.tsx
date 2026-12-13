@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Map as GoogleMap,
   AdvancedMarker,
@@ -17,11 +17,14 @@ import {
   buildGoogleMapsDirectionsUrl,
   buildGoogleMapsNavigationUrl,
   calculateHaversineEtaMinutes,
+  computeBearingDegrees,
   getCoordinatesForZone,
   haversineDistanceKm,
+  interpolateCoordinates,
   isValidCoordinatePair,
+  shouldRecomputeRoute,
 } from '../../lib/geolocation';
-import { MapPin, Navigation, ExternalLink, Bike } from 'lucide-react';
+import { MapPin, Navigation, ExternalLink, Bike, Gauge } from 'lucide-react';
 
 interface DeliveryLiveMapProps {
   pickupCommune: string;
@@ -34,6 +37,9 @@ interface DeliveryLiveMapProps {
   deliveryLng?: number;
   courierLat?: number;
   courierLng?: number;
+  courierHeading?: number;
+  courierSpeedKmh?: number;
+  courierUpdatedAt?: string;
   courierName?: string;
   heightClass?: string;
   showNavigationButtons?: boolean;
@@ -78,6 +84,120 @@ const MarkerWithInfo: React.FC<{
   );
 };
 
+const AnimatedCourierMarker: React.FC<{
+  targetPosition: Coordinates;
+  heading?: number;
+  speedKmh?: number;
+  updatedAt?: string;
+  courierName?: string;
+}> = ({ targetPosition, heading, speedKmh, updatedAt, courierName }) => {
+  const [markerRef, marker] = useAdvancedMarkerRef();
+  const [open, setOpen] = useState(false);
+  const [displayPos, setDisplayPos] = useState<Coordinates>(targetPosition);
+  const [displayHeading, setDisplayHeading] = useState<number>(heading ?? 0);
+
+  const currentPosRef = useRef<Coordinates>(targetPosition);
+  const animFrameRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const startPos = currentPosRef.current;
+    const distKm = haversineDistanceKm(startPos, targetPosition);
+
+    if (heading !== undefined && Number.isFinite(heading)) {
+      setDisplayHeading(heading);
+    } else {
+      const derivedBearing = computeBearingDegrees(startPos, targetPosition);
+      if (derivedBearing > 0) setDisplayHeading(derivedBearing);
+    }
+
+    // If jump > 5km or first render, snap immediately
+    if (distKm > 5 || (Math.abs(startPos.lat - targetPosition.lat) < 1e-6 && Math.abs(startPos.lng - targetPosition.lng) < 1e-6)) {
+      currentPosRef.current = targetPosition;
+      setDisplayPos(targetPosition);
+      return;
+    }
+
+    if (animFrameRef.current !== null) {
+      cancelAnimationFrame(animFrameRef.current);
+    }
+
+    const durationMs = 900;
+    const startTime = performance.now();
+
+    const step = (now: number) => {
+      const elapsed = now - startTime;
+      const rawT = Math.min(1, elapsed / durationMs);
+      // Cubic ease-out for Heetch-like smooth gliding
+      const easedT = 1 - Math.pow(1 - rawT, 3);
+      const nextPos = interpolateCoordinates(startPos, targetPosition, easedT);
+      currentPosRef.current = nextPos;
+      setDisplayPos(nextPos);
+      if (rawT < 1) {
+        animFrameRef.current = requestAnimationFrame(step);
+      } else {
+        animFrameRef.current = null;
+      }
+    };
+
+    animFrameRef.current = requestAnimationFrame(step);
+    return () => {
+      if (animFrameRef.current !== null) {
+        cancelAnimationFrame(animFrameRef.current);
+      }
+    };
+  }, [targetPosition.lat, targetPosition.lng, heading]);
+
+  const formattedTime = updatedAt
+    ? new Date(updatedAt).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+    : null;
+
+  return (
+    <>
+      <AdvancedMarker
+        ref={markerRef}
+        position={displayPos}
+        title={courierName ? `Livreur : ${courierName}` : 'Position Livreur GPS'}
+        zIndex={100}
+        onClick={() => setOpen((prev) => !prev)}
+      >
+        <div
+          className="relative flex items-center justify-center w-10 h-10 rounded-full bg-zinc-950 border-2 border-[#FF4D00] shadow-lg"
+          style={{
+            transform: `rotate(${Math.round(displayHeading)}deg)`,
+            transition: 'transform 260ms ease-out',
+          }}
+        >
+          <svg
+            viewBox="0 0 24 24"
+            className="w-5 h-5 text-[#FF4D00]"
+            fill="currentColor"
+            aria-hidden="true"
+          >
+            <path d="M12 2L19 20L12 16L5 20L12 2Z" />
+          </svg>
+        </div>
+      </AdvancedMarker>
+      {open && marker && (
+        <InfoWindow anchor={marker} pixelOffset={[0, -6]} onCloseClick={() => setOpen(false)}>
+          <div className="text-slate-900 px-1.5 py-0.5 text-xs space-y-0.5">
+            <p className="font-bold">{courierName ? `Coursier : ${courierName}` : 'Coursier BKO'}</p>
+            <p className="text-[11px] font-mono text-slate-600">
+              {displayPos.lat.toFixed(5)}, {displayPos.lng.toFixed(5)}
+            </p>
+            {(typeof speedKmh === 'number' || formattedTime) && (
+              <p className="text-[11px] text-slate-600">
+                {typeof speedKmh === 'number' ? `${Math.round(speedKmh)} km/h` : ''}
+                {typeof speedKmh === 'number' && formattedTime ? ' · ' : ''}
+                {formattedTime ? `MAJ ${formattedTime}` : ''}
+              </p>
+            )}
+          </div>
+        </InfoWindow>
+      )}
+    </>
+  );
+};
+
 const RouteOverlay: React.FC<{
   origin: GeoPoint;
   destination: GeoPoint;
@@ -90,97 +210,166 @@ const RouteOverlay: React.FC<{
   const routesLib = useMapsLibrary('routes');
   const { reportQuotaExceeded } = useMaps();
 
+  const polylinesRef = useRef<google.maps.Polyline[]>([]);
+  const inFlightRef = useRef(false);
+  const lastFetchedStaticKeyRef = useRef<string>('');
+  const lastCourierComputedCoordsRef = useRef<GeoPoint | null>(null);
+  const lastCourierComputedAtRef = useRef<number>(0);
+  const hasFittedBoundsRef = useRef<string>('');
+  const onRouteComputedRef = useRef(onRouteComputed);
+  onRouteComputedRef.current = onRouteComputed;
+
+  const originLat = origin.lat;
+  const originLng = origin.lng;
+  const destLat = destination.lat;
+  const destLng = destination.lng;
+  const courierLat = courier?.lat ?? null;
+  const courierLng = courier?.lng ?? null;
+
   useEffect(() => {
     if (!map || !coreLib) return;
+    const boundsKey = `${originLat.toFixed(4)},${originLng.toFixed(4)}->${destLat.toFixed(4)},${destLng.toFixed(4)}`;
+    if (hasFittedBoundsRef.current !== boundsKey) {
+      const bounds = new coreLib.LatLngBounds();
+      bounds.extend({ lat: originLat, lng: originLng });
+      bounds.extend({ lat: destLat, lng: destLng });
+      if (courierLat !== null && courierLng !== null) {
+        bounds.extend({ lat: courierLat, lng: courierLng });
+      }
+      map.fitBounds(bounds, 48);
+      hasFittedBoundsRef.current = boundsKey;
+    }
+  }, [map, coreLib, originLat, originLng, destLat, destLng, courierLat, courierLng]);
 
-    const bounds = new coreLib.LatLngBounds();
-    bounds.extend(origin);
-    bounds.extend(destination);
-    if (courier) bounds.extend(courier);
-    map.fitBounds(bounds, 48);
+  useEffect(() => {
+    if (!map || !routesLib) return;
 
-    if (!routesLib) return;
+    const staticKey = `${originLat.toFixed(4)},${originLng.toFixed(4)}->${destLat.toFixed(4)},${destLng.toFixed(4)}`;
+    const hasCourier = courierLat !== null && courierLng !== null;
 
-    let polylines: google.maps.Polyline[] = [];
+    if (hasCourier) {
+      const shouldRecalc =
+        lastFetchedStaticKeyRef.current !== staticKey ||
+        shouldRecomputeRoute({
+          lastCoords: lastCourierComputedCoordsRef.current,
+          currentCoords: { lat: courierLat, lng: courierLng },
+          lastComputedAtMs: lastCourierComputedAtRef.current,
+          minDistanceMeters: 150,
+          minIntervalMs: 45_000,
+        });
+      if (!shouldRecalc) return;
+    } else if (lastFetchedStaticKeyRef.current === staticKey && polylinesRef.current.length > 0) {
+      return;
+    }
+
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+
     let active = true;
+    const originPoint = { lat: originLat, lng: originLng };
+    const destPoint = { lat: destLat, lng: destLng };
+    const courierPoint = hasCourier ? { lat: courierLat, lng: courierLng } : null;
+    const routeOrigin = courierPoint || originPoint;
 
-    const routeOrigin = courier || origin;
+    const clearExistingPolylines = () => {
+      polylinesRef.current.forEach((p) => p.setMap(null));
+      polylinesRef.current = [];
+    };
 
     const computeWithMode = async () => {
-      let response = await routesLib.Route.computeRoutes({
-        origin: routeOrigin,
-        destination,
-        travelMode: 'TWO_WHEELER',
-        fields: ['distanceMeters', 'durationMillis', 'path', 'viewport'],
-        ...(courier ? { intermediates: [{ location: origin }] } : {}),
-        internalUsageAttributionIds: ['gmp_mcp_codeassist_v1_aistudio'],
-        language: 'fr',
-        region: 'ML',
-      }).catch(() => null);
-
-      if (!response?.routes?.length) {
-        response = await routesLib.Route.computeRoutes({
+      try {
+        let response = await routesLib.Route.computeRoutes({
           origin: routeOrigin,
-          destination,
-          travelMode: 'DRIVING',
+          destination: destPoint,
+          travelMode: 'TWO_WHEELER',
           fields: ['distanceMeters', 'durationMillis', 'path', 'viewport'],
-          ...(courier ? { intermediates: [{ location: origin }] } : {}),
+          ...(courierPoint ? { intermediates: [{ location: originPoint }] } : {}),
           internalUsageAttributionIds: ['gmp_mcp_codeassist_v1_aistudio'],
           language: 'fr',
           region: 'ML',
-        });
-      }
+        }).catch(() => null);
 
-      if (!active) return;
+        if (!response?.routes?.length) {
+          response = await routesLib.Route.computeRoutes({
+            origin: routeOrigin,
+            destination: destPoint,
+            travelMode: 'DRIVING',
+            fields: ['distanceMeters', 'durationMillis', 'path', 'viewport'],
+            ...(courierPoint ? { intermediates: [{ location: originPoint }] } : {}),
+            internalUsageAttributionIds: ['gmp_mcp_codeassist_v1_aistudio'],
+            language: 'fr',
+            region: 'ML',
+          });
+        }
 
-      const route = response?.routes?.[0];
-      if (route) {
-        polylines = route.createPolylines({
-          polylineOptions: {
-            strokeColor: '#f97316',
-            strokeOpacity: 0.92,
-            strokeWeight: 4,
-          },
-        });
-        polylines.forEach((p) => p.setMap(map));
+        if (!active) return;
 
-        if (onRouteComputed) {
-          const meters = Number(route.distanceMeters || 0);
-          const durationMs = Number(route.durationMillis || 0);
-          if (meters > 0) {
-            onRouteComputed(
-              Math.round((meters / 1000) * 10) / 10,
-              durationMs > 0
-                ? Math.max(5, Math.round(durationMs / 60000))
-                : calculateHaversineEtaMinutes(meters / 1000)
-            );
+        lastFetchedStaticKeyRef.current = staticKey;
+        if (courierPoint) {
+          lastCourierComputedCoordsRef.current = courierPoint;
+          lastCourierComputedAtRef.current = Date.now();
+        }
+
+        const route = response?.routes?.[0];
+        if (route) {
+          clearExistingPolylines();
+          const created = route.createPolylines({
+            polylineOptions: {
+              strokeColor: '#f97316',
+              strokeOpacity: 0.92,
+              strokeWeight: 4,
+            },
+          });
+          created.forEach((p) => p.setMap(map));
+          polylinesRef.current = created;
+
+          if (onRouteComputedRef.current) {
+            const meters = Number(route.distanceMeters || 0);
+            const durationMs = Number(route.durationMillis || 0);
+            if (meters > 0) {
+              onRouteComputedRef.current(
+                Math.round((meters / 1000) * 10) / 10,
+                durationMs > 0
+                  ? Math.max(5, Math.round(durationMs / 60000))
+                  : calculateHaversineEtaMinutes(meters / 1000)
+              );
+            }
           }
         }
+      } catch (err: unknown) {
+        const msg = String((err as any)?.message || err || '');
+        if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('OVER_QUERY_LIMIT')) {
+          reportQuotaExceeded();
+        }
+        if (!active || !mapsLib) return;
+        clearExistingPolylines();
+        const fallbackPoly = new mapsLib.Polyline({
+          path: courierPoint ? [courierPoint, originPoint, destPoint] : [originPoint, destPoint],
+          geodesic: true,
+          strokeColor: '#38bdf8',
+          strokeOpacity: 0.85,
+          strokeWeight: 3,
+          map,
+        });
+        polylinesRef.current = [fallbackPoly];
+      } finally {
+        inFlightRef.current = false;
       }
     };
 
-    computeWithMode().catch((err: unknown) => {
-      const msg = String((err as any)?.message || err || '');
-      if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('OVER_QUERY_LIMIT')) {
-        reportQuotaExceeded();
-      }
-      if (!active || !mapsLib) return;
-      const fallbackPoly = new mapsLib.Polyline({
-        path: courier ? [courier, origin, destination] : [origin, destination],
-        geodesic: true,
-        strokeColor: '#38bdf8',
-        strokeOpacity: 0.8,
-        strokeWeight: 3,
-        map,
-      });
-      polylines = [fallbackPoly];
-    });
+    void computeWithMode();
 
     return () => {
       active = false;
-      polylines.forEach((p) => p.setMap(null));
     };
-  }, [map, coreLib, mapsLib, routesLib, origin.lat, origin.lng, destination.lat, destination.lng, courier?.lat, courier?.lng, onRouteComputed, reportQuotaExceeded]);
+  }, [map, mapsLib, routesLib, originLat, originLng, destLat, destLng, courierLat, courierLng, reportQuotaExceeded]);
+
+  useEffect(() => {
+    return () => {
+      polylinesRef.current.forEach((p) => p.setMap(null));
+      polylinesRef.current = [];
+    };
+  }, []);
 
   return null;
 };
@@ -196,6 +385,9 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
   deliveryLng,
   courierLat,
   courierLng,
+  courierHeading,
+  courierSpeedKmh,
+  courierUpdatedAt,
   courierName,
   heightClass = 'h-64',
   showNavigationButtons = false,
@@ -249,10 +441,16 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
             <MapPin className="w-3.5 h-3.5" /> {deliveryQuartier || deliveryCommune}
           </span>
         </div>
-        <div className="flex items-center gap-2 font-mono">
+        <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
           {hasLiveCourier && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/30 text-sky-300 text-[10px] font-semibold">
-              <Bike className="w-3 h-3" /> GPS Coursier Actif
+            <span className="inline-flex items-center gap-1 text-emerald-400 text-[10px] font-bold">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+              GPS Coursier Live
+            </span>
+          )}
+          {hasLiveCourier && typeof courierSpeedKmh === 'number' && courierSpeedKmh > 0 && (
+            <span className="inline-flex items-center gap-1 text-zinc-300 text-[10px]">
+              <Gauge className="w-3 h-3 text-sky-400" /> {Math.round(courierSpeedKmh)} km/h
             </span>
           )}
           <span className="text-sky-400 font-bold">
@@ -294,14 +492,12 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
               subtitle={`${deliveryQuartier || ''} • ${deliveryCommune}`}
             />
             {courierPos && (
-              <MarkerWithInfo
-                position={courierPos}
-                background="#0ea5e9"
-                borderColor="#075985"
-                glyphColor="#ffffff"
-                glyphText="L"
-                title={courierName ? `Livreur : ${courierName}` : 'Position Livreur GPS'}
-                subtitle={`${courierPos.lat.toFixed(4)}, ${courierPos.lng.toFixed(4)}`}
+              <AnimatedCourierMarker
+                targetPosition={courierPos}
+                heading={courierHeading}
+                speedKmh={courierSpeedKmh}
+                updatedAt={courierUpdatedAt}
+                courierName={courierName}
               />
             )}
             <RouteOverlay
@@ -335,7 +531,7 @@ export const DeliveryLiveMap: React.FC<DeliveryLiveMapProps> = ({
             </div>
             <div className="flex-1 mx-2 border-t-2 border-dashed border-sky-500/60 relative flex items-center justify-center">
               {hasLiveCourier && (
-                <span className="px-2 py-0.5 rounded-full bg-sky-600 text-white text-[10px] font-bold flex items-center gap-1 shadow-xs">
+                <span className="px-2 py-0.5 rounded bg-sky-600 text-white text-[10px] font-bold flex items-center gap-1 shadow-xs">
                   <Bike className="w-3 h-3" /> En route
                 </span>
               )}

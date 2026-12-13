@@ -13,11 +13,14 @@ import {
   DeliveryPricingRule,
   AuditLogEntry,
   UserProfile,
+  CourierLiveLocation,
 } from '../types';
 import { calculateFinancialSummary } from '../lib/accounting';
 import { generateTrackingNumber, isValidStatusTransition } from '../lib/tracking';
 import { estimateBamakoDistanceAndDuration } from '../lib/zones';
 import { getSupabase, isServiceRoleKey, generateUuid } from '../lib/supabase';
+import { apiFetch } from '../lib/apiClient';
+import type { TelemetryPoint } from '../lib/nativeGps';
 import type { AdminDashboardKPIs } from '../lib/adminStats';
 import { useAuth } from './AuthContext';
 
@@ -41,6 +44,7 @@ interface DataContextType {
   expenses: ExpenseRecord[];
   notifications: AppNotification[];
   auditLogs: AuditLogEntry[];
+  liveLocationsByCourierId: Record<string, CourierLiveLocation>;
   pricingRule: DeliveryPricingRule;
   financialSummary: AccountingSummary;
   exactCounts: Partial<AdminDashboardKPIs> | null;
@@ -99,7 +103,18 @@ interface DataContextType {
     docType: 'id_document' | 'driver_license' | 'profile_photo'
   ) => Promise<{ success: boolean; url?: string; error?: string }>;
   setCourierOnline: (courierId: string, isOnline: boolean) => Promise<void>;
-  updateCourierLocation: (lat: number, lng: number) => Promise<boolean>;
+  updateCourierLocation: (
+    lat: number,
+    lng: number,
+    telemetry?: {
+      heading?: number;
+      speedKmh?: number;
+      accuracyMeters?: number;
+      recordedAt?: string;
+      isBackground?: boolean;
+    }
+  ) => Promise<boolean>;
+  sendCourierLocationBatch: (points: TelemetryPoint[]) => Promise<boolean>;
 
   // Order actions
   createOrder: (orderData: {
@@ -213,6 +228,9 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [expenses, setExpenses] = useState<ExpenseRecord[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [liveLocationsByCourierId, setLiveLocationsByCourierId] = useState<
+    Record<string, CourierLiveLocation>
+  >({});
   const [pricingRule, setPricingRule] = useState<DeliveryPricingRule>(DEFAULT_PRICING);
   const [exactCounts, setExactCounts] = useState<Partial<AdminDashboardKPIs> | null>(null);
   const [platformCapacity, setPlatformCapacity] = useState<{ maxClients: number; maxCouriers: number }>({
@@ -236,6 +254,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setExpenses([]);
       setNotifications([]);
       setAuditLogs([]);
+      setLiveLocationsByCourierId({});
       setExactCounts(null);
       setIsSupabaseLive(false);
       setSupabaseError(null);
@@ -282,7 +301,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     try {
-      const res = await fetch('/api/data/bootstrap', {
+      const res = await apiFetch('/api/data/bootstrap', {
         headers: { Authorization: `Bearer ${token}` },
       });
 
@@ -294,6 +313,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setExpenses([]);
         setNotifications([]);
         setAuditLogs([]);
+        setLiveLocationsByCourierId({});
         setIsSupabaseLive(false);
         return;
       }
@@ -306,24 +326,71 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       const data = await res.json();
       if (data?.source === 'supabase') {
+        const nextCouriers = Array.isArray(data.couriers) ? (data.couriers as CourierProfile[]) : [];
+        const nextOrders = Array.isArray(data.orders)
+          ? (data.orders as any[]).map((o) => ({
+              ...o,
+              status_history: Array.isArray(o.status_history) ? o.status_history : [],
+            }))
+          : [];
         setClients(Array.isArray(data.clients) ? (data.clients as ClientProfile[]) : []);
         setProfiles(Array.isArray(data.profiles) ? (data.profiles as UserProfile[]) : []);
-        setCouriers(Array.isArray(data.couriers) ? (data.couriers as CourierProfile[]) : []);
+        setCouriers(nextCouriers);
         if (Array.isArray(data.savedAddresses)) {
           setSavedAddresses(data.savedAddresses as SavedAddress[]);
         }
-        setOrders(
-          Array.isArray(data.orders)
-            ? (data.orders as any[]).map((o) => ({
-                ...o,
-                status_history: Array.isArray(o.status_history) ? o.status_history : [],
-              }))
-            : []
-        );
+        setOrders(nextOrders);
         setPayments(Array.isArray(data.payments) ? (data.payments as any[]).map(mapPaymentRow) : []);
         setExpenses(Array.isArray(data.expenses) ? (data.expenses as any[]).map(mapExpenseRow) : []);
         setNotifications(Array.isArray(data.notifications) ? (data.notifications as any[]).map(mapNotificationRow) : []);
         setAuditLogs(Array.isArray(data.auditLogs) ? (data.auditLogs as AuditLogEntry[]) : []);
+
+        const locMap: Record<string, CourierLiveLocation> = {};
+        if (Array.isArray(data.liveLocations)) {
+          for (const loc of data.liveLocations) {
+            if (loc?.courier_id && typeof loc.lat === 'number' && typeof loc.lng === 'number') {
+              locMap[String(loc.courier_id)] = {
+                courier_id: String(loc.courier_id),
+                lat: Number(loc.lat),
+                lng: Number(loc.lng),
+                heading: typeof loc.heading === 'number' ? loc.heading : undefined,
+                speed_kmh: typeof loc.speed_kmh === 'number' ? loc.speed_kmh : undefined,
+                accuracy_meters: typeof loc.accuracy_meters === 'number' ? loc.accuracy_meters : undefined,
+                is_background: Boolean(loc.is_background),
+                recorded_at: loc.recorded_at || loc.updated_at || new Date().toISOString(),
+                updated_at: loc.updated_at || new Date().toISOString(),
+              };
+            }
+          }
+        }
+        for (const c of nextCouriers) {
+          if (!locMap[c.id] && typeof c.current_lat === 'number' && typeof c.current_lng === 'number') {
+            locMap[c.id] = {
+              courier_id: c.id,
+              lat: c.current_lat,
+              lng: c.current_lng,
+              heading: c.current_heading,
+              speed_kmh: c.current_speed_kmh,
+              recorded_at: c.last_location_at || new Date().toISOString(),
+              updated_at: c.last_location_at || new Date().toISOString(),
+            };
+          }
+        }
+        for (const o of nextOrders) {
+          if (o.courier_id && !locMap[o.courier_id] && typeof o.courier_lat === 'number' && typeof o.courier_lng === 'number') {
+            locMap[o.courier_id] = {
+              courier_id: o.courier_id,
+              lat: o.courier_lat,
+              lng: o.courier_lng,
+              heading: o.courier_heading,
+              speed_kmh: o.courier_speed_kmh,
+              recorded_at: o.courier_location_updated_at || new Date().toISOString(),
+              updated_at: o.courier_location_updated_at || new Date().toISOString(),
+            };
+          }
+        }
+        setLiveLocationsByCourierId(locMap);
+
         if (data.pricingRule) {
           setPricingRule((prev) => ({ ...prev, ...data.pricingRule }));
         }
@@ -381,8 +448,66 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     }
 
+    const applyLiveGpsUpdate = (loc: {
+      courier_id: string;
+      lat: number;
+      lng: number;
+      heading?: number;
+      speed_kmh?: number;
+      accuracy_meters?: number;
+      is_background?: boolean;
+      recorded_at?: string;
+      updated_at?: string;
+    }) => {
+      const cId = String(loc.courier_id || '');
+      if (!cId || !Number.isFinite(loc.lat) || !Number.isFinite(loc.lng)) return;
+      const nowIso = loc.updated_at || new Date().toISOString();
+      const normalized: CourierLiveLocation = {
+        courier_id: cId,
+        lat: Number(loc.lat),
+        lng: Number(loc.lng),
+        heading: typeof loc.heading === 'number' ? loc.heading : undefined,
+        speed_kmh: typeof loc.speed_kmh === 'number' ? loc.speed_kmh : undefined,
+        accuracy_meters: typeof loc.accuracy_meters === 'number' ? loc.accuracy_meters : undefined,
+        is_background: Boolean(loc.is_background),
+        recorded_at: loc.recorded_at || nowIso,
+        updated_at: nowIso,
+      };
+      setLiveLocationsByCourierId((prev) => ({ ...prev, [cId]: normalized }));
+      setCouriers((prev) =>
+        prev.map((c) =>
+          c.id === cId
+            ? {
+                ...c,
+                current_lat: normalized.lat,
+                current_lng: normalized.lng,
+                current_heading: normalized.heading ?? c.current_heading,
+                current_speed_kmh: normalized.speed_kmh ?? c.current_speed_kmh,
+                last_location_at: normalized.updated_at,
+              }
+            : c
+        )
+      );
+      setOrders((prev) =>
+        prev.map((o) =>
+          o.courier_id === cId &&
+          ['livreur_affecte', 'recuperation_effectuee', 'en_livraison'].includes(o.status)
+            ? {
+                ...o,
+                courier_lat: normalized.lat,
+                courier_lng: normalized.lng,
+                courier_heading: normalized.heading ?? o.courier_heading,
+                courier_speed_kmh: normalized.speed_kmh ?? o.courier_speed_kmh,
+                courier_location_updated_at: normalized.updated_at,
+              }
+            : o
+        )
+      );
+    };
+
     const supabase = getSupabase();
     let channel: ReturnType<NonNullable<typeof supabase>['channel']> | null = null;
+    let liveGpsChannel: ReturnType<NonNullable<typeof supabase>['channel']> | null = null;
 
     if (supabase && isSupabaseLive) {
       channel = supabase
@@ -390,7 +515,27 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, () => {
           refreshFromSupabase();
         })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'couriers' }, () => {
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'couriers' }, (payload: any) => {
+          const next = payload?.new;
+          const prevRow = payload?.old;
+          // Only patch coordinates in memory if status & is_online didn't change
+          if (
+            payload?.eventType === 'UPDATE' &&
+            next &&
+            prevRow &&
+            next.status === prevRow.status &&
+            next.is_online === prevRow.is_online &&
+            typeof next.current_lat === 'number' &&
+            typeof next.current_lng === 'number'
+          ) {
+            applyLiveGpsUpdate({
+              courier_id: String(next.id),
+              lat: Number(next.current_lat),
+              lng: Number(next.current_lng),
+              updated_at: next.last_location_at || new Date().toISOString(),
+            });
+            return;
+          }
           refreshFromSupabase();
         })
         .on('postgres_changes', { event: '*', schema: 'public', table: 'notifications' }, () => {
@@ -406,6 +551,31 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
           if (status === 'SUBSCRIBED') setRealtimeStatus('connected');
           else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') setRealtimeStatus('error');
         });
+
+      // Lightweight high-frequency GPS stream (does NOT trigger /api/data/bootstrap)
+      liveGpsChannel = supabase
+        .channel('bko-live-gps')
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'courier_live_locations' },
+          (payload: any) => {
+            const row = payload?.new;
+            if (row && row.courier_id && typeof row.lat === 'number' && typeof row.lng === 'number') {
+              applyLiveGpsUpdate({
+                courier_id: String(row.courier_id),
+                lat: Number(row.lat),
+                lng: Number(row.lng),
+                heading: typeof row.heading === 'number' ? row.heading : undefined,
+                speed_kmh: typeof row.speed_kmh === 'number' ? row.speed_kmh : undefined,
+                accuracy_meters: typeof row.accuracy_meters === 'number' ? row.accuracy_meters : undefined,
+                is_background: Boolean(row.is_background),
+                recorded_at: row.recorded_at || row.updated_at,
+                updated_at: row.updated_at || new Date().toISOString(),
+              });
+            }
+          }
+        )
+        .subscribe();
     }
 
     return () => {
@@ -413,6 +583,9 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       bc?.close();
       if (channel && supabase) {
         supabase.removeChannel(channel);
+      }
+      if (liveGpsChannel && supabase) {
+        supabase.removeChannel(liveGpsChannel);
       }
     };
   }, [currentUser, isSupabaseLive, refreshFromSupabase]);
@@ -484,7 +657,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const token = await getAuthToken();
     if (!token) return;
 
-    const res = await fetch('/api/admin/db/row', {
+    const res = await apiFetch('/api/admin/db/row', {
       method: 'DELETE',
       headers: {
         'Content-Type': 'application/json',
@@ -540,7 +713,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     try {
-      const res = await fetch('/api/auth/courier-status', {
+      const res = await apiFetch('/api/auth/courier-status', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -586,7 +759,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { success: false, error: 'Session expirée.' };
     }
     try {
-      const res = await fetch('/api/admin/courier-activity', {
+      const res = await apiFetch('/api/admin/courier-activity', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -620,7 +793,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { success: false, error: 'Session expirée.' };
     }
     try {
-      const res = await fetch('/api/admin/courier-document-url', {
+      const res = await apiFetch('/api/admin/courier-document-url', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -647,7 +820,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       prev.map((c) => (c.id === courierId ? { ...c, is_online: isOnline, last_seen_at: now } : c))
     );
 
-    await fetch('/api/courier/presence', {
+    await apiFetch('/api/courier/presence', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -658,41 +831,112 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     broadcastRealtimeEvent('courier_presence', { courierId, isOnline });
   };
 
-  const updateCourierLocation = async (lat: number, lng: number): Promise<boolean> => {
-    const token = await getAuthToken();
-    if (!token || !currentUser || currentUser.role !== 'livreur') return false;
-    const now = new Date().toISOString();
+  const updateCourierLocation = useCallback(
+    async (
+      lat: number,
+      lng: number,
+      telemetry?: {
+        heading?: number;
+        speedKmh?: number;
+        accuracyMeters?: number;
+        recordedAt?: string;
+        isBackground?: boolean;
+      }
+    ): Promise<boolean> => {
+      const token = await getAuthToken();
+      if (!token || !currentUser || currentUser.role !== 'livreur') return false;
+      const now = new Date().toISOString();
+      const targetCourierId =
+        userCourierProfile?.id || couriers.find((c) => c.user_id === currentUser.id)?.id;
 
-    setCouriers((prev) =>
-      prev.map((c) =>
-        c.user_id === currentUser.id || (userCourierProfile?.id && c.id === userCourierProfile.id)
-          ? { ...c, current_lat: lat, current_lng: lng, last_location_at: now }
-          : c
-      )
-    );
-    if (userCourierProfile) {
-      setUserCourierProfile({
-        ...userCourierProfile,
-        current_lat: lat,
-        current_lng: lng,
-        last_location_at: now,
-      });
-    }
+      if (targetCourierId) {
+        setLiveLocationsByCourierId((prev) => ({
+          ...prev,
+          [targetCourierId]: {
+            courier_id: targetCourierId,
+            lat,
+            lng,
+            heading: telemetry?.heading,
+            speed_kmh: telemetry?.speedKmh,
+            accuracy_meters: telemetry?.accuracyMeters,
+            is_background: Boolean(telemetry?.isBackground),
+            recorded_at: telemetry?.recordedAt || now,
+            updated_at: now,
+          },
+        }));
+      }
 
-    try {
-      const res = await fetch('/api/courier/location', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ lat, lng }),
-      });
-      return res.ok;
-    } catch {
-      return false;
-    }
-  };
+      setCouriers((prev) =>
+        prev.map((c) =>
+          c.user_id === currentUser.id || (userCourierProfile?.id && c.id === userCourierProfile.id)
+            ? {
+                ...c,
+                current_lat: lat,
+                current_lng: lng,
+                current_heading: telemetry?.heading ?? c.current_heading,
+                current_speed_kmh: telemetry?.speedKmh ?? c.current_speed_kmh,
+                last_location_at: now,
+              }
+            : c
+        )
+      );
+      if (userCourierProfile) {
+        setUserCourierProfile({
+          ...userCourierProfile,
+          current_lat: lat,
+          current_lng: lng,
+          current_heading: telemetry?.heading ?? userCourierProfile.current_heading,
+          current_speed_kmh: telemetry?.speedKmh ?? userCourierProfile.current_speed_kmh,
+          last_location_at: now,
+        });
+      }
+
+      try {
+        const res = await apiFetch('/api/courier/location', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            lat,
+            lng,
+            ...(telemetry?.heading !== undefined ? { heading: telemetry.heading } : {}),
+            ...(telemetry?.speedKmh !== undefined ? { speedKmh: telemetry.speedKmh } : {}),
+            ...(telemetry?.accuracyMeters !== undefined ? { accuracyMeters: telemetry.accuracyMeters } : {}),
+            ...(telemetry?.recordedAt ? { recordedAt: telemetry.recordedAt } : {}),
+            ...(telemetry?.isBackground !== undefined ? { isBackground: telemetry.isBackground } : {}),
+          }),
+        });
+        return res.ok;
+      } catch {
+        return false;
+      }
+    },
+    [currentUser, userCourierProfile, couriers, getAuthToken, setUserCourierProfile]
+  );
+
+  const sendCourierLocationBatch = useCallback(
+    async (points: TelemetryPoint[]): Promise<boolean> => {
+      if (!points.length) return true;
+      const token = await getAuthToken();
+      if (!token || !currentUser || currentUser.role !== 'livreur') return false;
+      try {
+        const res = await apiFetch('/api/courier/location/batch', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ points: points.slice(0, 100) }),
+        });
+        return res.ok;
+      } catch {
+        return false;
+      }
+    },
+    [currentUser, getAuthToken]
+  );
 
   // Order creation (authoritative server calculation + persistence)
   const createOrder = async (orderData: {
@@ -734,7 +978,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const now = new Date().toISOString();
     const dist = estimateBamakoDistanceAndDuration(orderData.pickup_commune, orderData.delivery_commune);
 
-    const apiRes = await fetch('/api/orders/create', {
+    const apiRes = await apiFetch('/api/orders/create', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -797,7 +1041,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!token) return false;
 
     try {
-      const apiRes = await fetch('/api/orders/update-status', {
+      const apiRes = await apiFetch('/api/orders/update-status', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -837,7 +1081,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const token = await getAuthToken();
     if (!token) return;
 
-    const res = await fetch('/api/orders/assign-courier', {
+    const res = await apiFetch('/api/orders/assign-courier', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -868,7 +1112,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     try {
-      const response = await fetch('/api/orders/accept-mission', {
+      const response = await apiFetch('/api/orders/accept-mission', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -931,7 +1175,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     try {
-      const response = await fetch('/api/orders/confirm-delivery-otp', {
+      const response = await apiFetch('/api/orders/confirm-delivery-otp', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -972,7 +1216,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const token = await getAuthToken();
     if (!token) return;
 
-    const res = await fetch('/api/payments/reconcile-cash', {
+    const res = await apiFetch('/api/payments/reconcile-cash', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1011,7 +1255,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const token = await getAuthToken();
     if (!token) return;
 
-    const res = await fetch('/api/payments/validate-status', {
+    const res = await apiFetch('/api/payments/validate-status', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1032,7 +1276,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const token = await getAuthToken();
     if (token) {
-      await fetch('/api/admin/pricing', {
+      await apiFetch('/api/admin/pricing', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1048,7 +1292,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const token = await getAuthToken();
     if (!token) return;
 
-    const res = await fetch('/api/admin/expenses', {
+    const res = await apiFetch('/api/admin/expenses', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1084,7 +1328,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       q.set('page', String(params?.page || 1));
       q.set('limit', String(params?.limit || 25));
 
-      const res = await fetch(`/api/admin/clients?${q.toString()}`, {
+      const res = await apiFetch(`/api/admin/clients?${q.toString()}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
       const data = await res.json().catch(() => ({}));
@@ -1121,7 +1365,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       q.set('page', String(params?.page || 1));
       q.set('limit', String(params?.limit || 25));
 
-      const res = await fetch(`/api/admin/couriers?${q.toString()}`, {
+      const res = await apiFetch(`/api/admin/couriers?${q.toString()}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
       const data = await res.json().catch(() => ({}));
@@ -1158,6 +1402,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         expenses,
         notifications,
         auditLogs,
+        liveLocationsByCourierId,
         pricingRule,
         financialSummary,
         exactCounts,
@@ -1181,6 +1426,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         getCourierDocumentUrl,
         setCourierOnline,
         updateCourierLocation,
+        sendCourierLocationBatch,
         createOrder,
         updateOrderStatus,
         assignCourier,

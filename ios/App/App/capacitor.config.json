@@ -1,0 +1,19 @@
+{
+	"appId": "ml.bkolivraison.app",
+	"appName": "BKO-Livraison",
+	"webDir": "dist",
+	"server": {
+		"androidScheme": "https"
+	},
+	"plugins": {
+		"CapacitorHttp": {
+			"enabled": false
+		}
+	},
+	"packageClassList": [
+		"BackgroundGeolocation",
+		"GeolocationPlugin",
+		"CAPNetworkPlugin",
+		"PreferencesPlugin"
+	]
+}

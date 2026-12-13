@@ -1,9 +1,10 @@
 import React, { useState } from 'react';
+import { useAuth } from '../../context/AuthContext';
 import { useData } from '../../context/DataContext';
-import { formatFCFA } from '../../lib/currency';
+import { apiFetch } from '../../lib/apiClient';
 import { ORDER_STATUS_LABELS, ORDER_STATUS_COLORS, ORDER_STATUS_STEPS } from '../../lib/tracking';
 import { DeliveryLiveMap } from '../maps/DeliveryLiveMap';
-import { Search, X, PackageCheck, MapPin, CheckCircle2, Clock, ShieldCheck, AlertCircle } from 'lucide-react';
+import { Search, X, PackageCheck, MapPin, CheckCircle2, Clock, ShieldCheck, AlertCircle, Lock } from 'lucide-react';
 
 interface PublicTrackingModalProps {
   isOpen: boolean;
@@ -16,9 +17,11 @@ export const PublicTrackingModal: React.FC<PublicTrackingModalProps> = ({
   onClose,
   initialTrackingCode = '',
 }) => {
-  const { orders } = useData();
+  const { getAuthToken } = useAuth();
+  const { orders, liveLocationsByCourierId } = useData();
   const [trackingInput, setTrackingInput] = useState(initialTrackingCode);
   const [searchedOrder, setSearchedOrder] = useState<typeof orders[0] | null>(null);
+  const [liveGpsRestricted, setLiveGpsRestricted] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
 
   const [isSearching, setIsSearching] = useState(false);
@@ -33,15 +36,20 @@ export const PublicTrackingModal: React.FC<PublicTrackingModalProps> = ({
     const localMatch = orders.find((o) => o.tracking_number.toUpperCase() === query);
     if (localMatch) {
       setSearchedOrder(localMatch);
+      setLiveGpsRestricted(false);
       setHasSearched(true);
       return;
     }
 
     setIsSearching(true);
     try {
-      const res = await fetch(`/api/tracking/${encodeURIComponent(query)}`);
+      const token = await getAuthToken();
+      const res = await apiFetch(`/api/tracking/${encodeURIComponent(query)}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
       const data = await res.json();
       if (data && data.found) {
+        setLiveGpsRestricted(Boolean(data.liveGpsRestricted));
         setSearchedOrder({
           id: 'public-' + query,
           tracking_number: data.trackingNumber,
@@ -61,8 +69,12 @@ export const PublicTrackingModal: React.FC<PublicTrackingModalProps> = ({
           delivery_contact_phone: '',
           delivery_lat: data.delivery_lat,
           delivery_lng: data.delivery_lng,
+          courier_id: data.courier_id,
+          courier_name: data.courier_name,
           courier_lat: data.courier_lat,
           courier_lng: data.courier_lng,
+          courier_heading: data.courier_heading,
+          courier_speed_kmh: data.courier_speed_kmh,
           courier_location_updated_at: data.courier_location_updated_at,
           estimated_distance_km: data.estimated_distance_km,
           estimated_duration_min: data.estimated_duration_min,
@@ -75,15 +87,25 @@ export const PublicTrackingModal: React.FC<PublicTrackingModalProps> = ({
           payment_method: 'especes',
         });
       } else {
+        setLiveGpsRestricted(false);
         setSearchedOrder(null);
       }
     } catch {
+      setLiveGpsRestricted(false);
       setSearchedOrder(null);
     } finally {
       setIsSearching(false);
       setHasSearched(true);
     }
   };
+
+  const liveCourierLoc =
+    searchedOrder?.courier_id ? liveLocationsByCourierId[searchedOrder.courier_id] : undefined;
+  const effectiveCourierLat = liveCourierLoc?.lat ?? searchedOrder?.courier_lat;
+  const effectiveCourierLng = liveCourierLoc?.lng ?? searchedOrder?.courier_lng;
+  const effectiveHeading = liveCourierLoc?.heading ?? searchedOrder?.courier_heading;
+  const effectiveSpeedKmh = liveCourierLoc?.speed_kmh ?? searchedOrder?.courier_speed_kmh;
+  const effectiveUpdatedAt = liveCourierLoc?.recorded_at ?? searchedOrder?.courier_location_updated_at;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-xs overflow-y-auto">
@@ -224,11 +246,24 @@ export const PublicTrackingModal: React.FC<PublicTrackingModalProps> = ({
                 deliveryQuartier={searchedOrder.delivery_quartier}
                 deliveryLat={searchedOrder.delivery_lat}
                 deliveryLng={searchedOrder.delivery_lng}
-                courierLat={searchedOrder.courier_lat}
-                courierLng={searchedOrder.courier_lng}
+                courierLat={effectiveCourierLat}
+                courierLng={effectiveCourierLng}
+                courierHeading={effectiveHeading}
+                courierSpeedKmh={effectiveSpeedKmh}
+                courierUpdatedAt={effectiveUpdatedAt}
                 courierName={searchedOrder.courier_name}
                 heightClass="h-52"
               />
+
+              {liveGpsRestricted &&
+                ['livreur_affecte', 'recuperation_effectuee', 'en_livraison'].includes(searchedOrder.status) && (
+                  <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-700 text-[11px] text-slate-300 flex items-center gap-2">
+                    <Lock className="w-3.5 h-3.5 text-orange-400 shrink-0" />
+                    <span>
+                      La position GPS exacte du livreur est protégée. Connectez-vous en tant que client expéditeur pour voir son déplacement en direct.
+                    </span>
+                  </div>
+                )}
 
               {/* Status History Timeline */}
               <div className="space-y-2 pt-2 border-t border-slate-800">

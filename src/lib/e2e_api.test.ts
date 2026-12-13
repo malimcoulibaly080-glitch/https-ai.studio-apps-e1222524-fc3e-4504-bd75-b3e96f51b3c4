@@ -340,12 +340,13 @@ test('E2E HTTP Lifecycle & Security Hardening Tests (Auth, RBAC, RLS isolation, 
         delivery_contact_phone: '+223 66 55 44 33',
         parcel_description: 'Colis électronique scellé',
         parcel_weight_kg: 1.5,
-        payment_method: 'orange_money',
+        payment_method: 'especes',
       },
       clientToken
     );
     assert.equal(ordCreate.status, 201);
     const order = ordCreate.data.order;
+    assert.equal(order.payment_method, 'especes');
     assert.ok(order.tracking_number.startsWith('BKO-'));
     assert.match(order.otp_code, /^\d{4}$/);
     assert.ok(order.estimated_distance_km > 0);
@@ -1020,14 +1021,14 @@ test('E2E HTTP Lifecycle & Security Hardening Tests (Auth, RBAC, RLS isolation, 
     try {
       process.env.PAYDUNYA_MASTER_KEY = 'e2e-paydunya-master-secret-2026';
 
-      // Facture directe en mode sans clés complètes (le client propriétaire obtient fallback 'direct')
+      // Facture COD espèces (le client propriétaire obtient le reçu COD)
       const invoiceClientOk = await post(
         '/api/payments/create-invoice',
         { orderId: order.id },
         clientToken
       );
       assert.equal(invoiceClientOk.status, 200);
-      assert.equal(invoiceClientOk.data.provider, 'direct');
+      assert.equal(invoiceClientOk.data.provider, 'cash');
 
       // Autre utilisateur non propriétaire refusé (403)
       const invoiceStealTry = await post(
@@ -1423,6 +1424,173 @@ test('E2E HTTP Lifecycle & Security Hardening Tests (Auth, RBAC, RLS isolation, 
     assert.equal(adminWalletSummary.status, 200);
     assert.ok(adminWalletSummary.data.platformSummary.platformCommissionTotalFcfa >= 400);
     assert.ok(adminWalletSummary.data.platformSummary.totalTopupsReceivedFcfa >= 5000);
+
+    // 26. Phase 1-3 : Confidentialité Tracking GPS, Anti-Spoofing, Batch Offline, Cache Routes & CORS Capacitor
+    // Créer une commande active en cours de mission pour vérifier le partage GPS temps réel
+    const activeOrderRes = await post(
+      '/api/orders/create',
+      {
+        pickup_commune: 'Commune IV',
+        pickup_quartier: 'ACI 2000',
+        pickup_address: 'Rue GPS 1',
+        pickup_contact_name: 'Client Live GPS',
+        pickup_contact_phone: '+22376999900',
+        delivery_commune: 'Commune V',
+        delivery_quartier: 'Badalabougou',
+        delivery_address: 'Rue GPS 2',
+        delivery_contact_name: 'Dest Live GPS',
+        delivery_contact_phone: '+22376888800',
+        parcel_description: 'Colis Suivi Live',
+        delivery_fee_fcfa: 1500,
+        payment_method: 'especes',
+      },
+      clientToken
+    );
+    assert.equal(activeOrderRes.status, 201);
+    const activeOrder = activeOrderRes.data.order;
+
+    const acceptActiveRes = await post(
+      '/api/orders/accept-mission',
+      { orderId: activeOrder.id, courierId: courier2Id },
+      c2Token
+    );
+    assert.equal(acceptActiveRes.status, 200);
+
+    const baseT = Date.now() - 20_000;
+    const c2LivePost = await post(
+      '/api/courier/location',
+      {
+        lat: 12.625,
+        lng: -8.005,
+        heading: 90,
+        speedKmh: 28,
+        accuracyMeters: 12,
+        recordedAt: new Date(baseT).toISOString(),
+        isBackground: true,
+      },
+      c2Token
+    );
+    assert.equal(c2LivePost.status, 200);
+    assert.equal(c2LivePost.data.success, true);
+
+    // Anonyme : les coordonnées exactes du livreur doivent être masquées (liveGpsRestricted: true)
+    const anonTrack = await get(`/api/tracking/${activeOrder.tracking_number}`);
+    assert.equal(anonTrack.status, 200);
+    assert.equal(anonTrack.data.found, true);
+    assert.equal(anonTrack.data.liveGpsRestricted, true);
+    assert.equal(anonTrack.data.courier_lat, undefined);
+    assert.equal(anonTrack.data.courier_lng, undefined);
+
+    // Client propriétaire & Admin : accès complet aux coordonnées GPS temps réel tant que la course est active
+    const ownerTrack = await get(`/api/tracking/${activeOrder.tracking_number}`, clientToken);
+    assert.equal(ownerTrack.status, 200);
+    assert.equal(ownerTrack.data.liveGpsRestricted, false);
+    assert.equal(ownerTrack.data.courier_lat, 12.625);
+    assert.equal(ownerTrack.data.courier_lng, -8.005);
+
+    const adminTrack = await get(`/api/tracking/${activeOrder.tracking_number}`, adminToken);
+    assert.equal(adminTrack.status, 200);
+    assert.equal(adminTrack.data.liveGpsRestricted, false);
+    assert.equal(adminTrack.data.courier_lat, 12.625);
+
+    // Une commande déjà livrée ne divulgue plus la position GPS temps réel du livreur
+    const deliveredTrack = await get(`/api/tracking/${cashOrder.tracking_number}`, clientToken);
+    assert.equal(deliveredTrack.status, 200);
+    assert.equal(deliveredTrack.data.courier_lat, undefined);
+
+    // Anti-spoofing : hors Mali + téléportation impossible rejetés
+    const outOfMaliPost = await post(
+      '/api/courier/location',
+      { lat: 48.8566, lng: 2.3522, accuracyMeters: 10 },
+      c2Token
+    );
+    assert.equal(outOfMaliPost.status, 400);
+    assert.equal(outOfMaliPost.data.error_code, 'OUT_OF_SERVICE_BOUNDS');
+
+    const teleportPost = await post(
+      '/api/courier/location',
+      {
+        lat: 16.271,
+        lng: -0.044,
+        accuracyMeters: 15,
+        recordedAt: new Date(baseT + 5000).toISOString(),
+      },
+      c2Token
+    );
+    assert.equal(teleportPost.status, 400);
+    assert.equal(teleportPost.data.error_code, 'IMPLAUSIBLE_TELEPORT');
+
+    // Synchronisation par lot (offline queue) : interdite aux clients, valide pour livreur approuvé
+    const clientBatchTry = await post(
+      '/api/courier/location/batch',
+      { points: [{ lat: 12.626, lng: -8.004, recordedAt: new Date(baseT + 6000).toISOString() }] },
+      clientToken
+    );
+    assert.equal(clientBatchTry.status, 403);
+
+    const c2BatchOk = await post(
+      '/api/courier/location/batch',
+      {
+        points: [
+          {
+            lat: 12.6255,
+            lng: -8.0045,
+            heading: 45,
+            speedKmh: 24,
+            accuracyMeters: 10,
+            recordedAt: new Date(baseT + 7000).toISOString(),
+            isBackground: true,
+          },
+          {
+            lat: 12.626,
+            lng: -8.004,
+            heading: 50,
+            speedKmh: 26,
+            accuracyMeters: 9,
+            recordedAt: new Date(baseT + 14000).toISOString(),
+            isBackground: true,
+          },
+        ],
+      },
+      c2Token
+    );
+    assert.equal(c2BatchOk.status, 200);
+    assert.equal(c2BatchOk.data.success, true);
+    assert.equal(c2BatchOk.data.acceptedCount, 2);
+
+    // Cache serveur TTL ou fallback Haversine déterministe sur /api/maps/route-estimate
+    const routePayload = {
+      origin: { lat: 12.6411, lng: -8.0122 },
+      destination: { lat: 12.6155, lng: -7.9888 },
+      travelMode: 'TWO_WHEELER',
+    };
+    const r1 = await post('/api/maps/route-estimate', routePayload);
+    assert.equal(r1.status, 200);
+    assert.equal(r1.data.success, true);
+    const r2 = await post('/api/maps/route-estimate', routePayload);
+    assert.equal(r2.status, 200);
+    if (r1.data.source === 'google-routes-v2') {
+      assert.equal(r2.data.cached, true);
+    } else {
+      assert.equal(r2.data.source, 'haversine-fallback');
+      assert.equal(r2.data.distanceKm, r1.data.distanceKm);
+    }
+
+    // Politique CORS : Capacitor natif autorisé, domaine inconnu bloqué
+    const capCorsRes = await fetch(`${baseUrl}/api/maps/config`, {
+      headers: { Origin: 'capacitor://localhost' },
+    });
+    assert.equal(capCorsRes.headers.get('access-control-allow-origin'), 'capacitor://localhost');
+
+    const httpsCapCorsRes = await fetch(`${baseUrl}/api/maps/config`, {
+      headers: { Origin: 'https://localhost' },
+    });
+    assert.equal(httpsCapCorsRes.headers.get('access-control-allow-origin'), 'https://localhost');
+
+    const evilCorsRes = await fetch(`${baseUrl}/api/maps/config`, {
+      headers: { Origin: 'https://evil-attacker.example' },
+    });
+    assert.equal(evilCorsRes.headers.get('access-control-allow-origin'), null);
   } finally {
     if (prevSmsWebhookUrl === undefined) {
       delete process.env.SMS_WEBHOOK_URL;

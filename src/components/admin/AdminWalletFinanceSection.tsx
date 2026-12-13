@@ -15,6 +15,7 @@ import {
   RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
+import { apiFetch } from '../../lib/apiClient';
 
 interface AdminWalletFinanceSectionProps {
   getAuthToken: () => Promise<string | null>;
@@ -66,7 +67,7 @@ export const AdminWalletFinanceSection: React.FC<AdminWalletFinanceSectionProps>
     }
     setLoading(true);
     try {
-      const res = await fetch('/api/wallet/summary', {
+      const res = await apiFetch('/api/wallet/summary', {
         headers: { Authorization: `Bearer ${token}` },
       });
       const data = await res.json().catch(() => ({}));
@@ -101,7 +102,7 @@ export const AdminWalletFinanceSection: React.FC<AdminWalletFinanceSectionProps>
     setSavingPolicy(true);
     setFeedback(null);
     try {
-      const res = await fetch('/api/admin/wallet-policy', {
+      const res = await apiFetch('/api/admin/wallet-policy', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -152,7 +153,7 @@ export const AdminWalletFinanceSection: React.FC<AdminWalletFinanceSectionProps>
           ? '/api/admin/courier-wallet/topup'
           : '/api/admin/courier-wallet/payout';
 
-      const res = await fetch(endpoint, {
+      const res = await apiFetch(endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -363,22 +364,14 @@ export const AdminWalletFinanceSection: React.FC<AdminWalletFinanceSectionProps>
           </div>
         </form>
 
-        <div className="pt-2 border-t border-zinc-100 flex flex-wrap items-center gap-x-6 gap-y-1 text-[11px] text-zinc-600">
-          <span>
-            Passerelle PayDunya (Orange Money auto) :{' '}
-            <strong className={paydunyaConfigured ? 'text-emerald-700' : 'text-amber-700'}>
-              {paydunyaConfigured
-                ? `Activée (${paydunyaMode})`
-                : 'Non configurée (ajoutez PAYDUNYA_MASTER_KEY / PRIVATE_KEY / TOKEN dans vos secrets serveur)'}
-            </strong>
-          </span>
-          {policy.ownerOrangeMoneyNumber && (
+        {policy.ownerOrangeMoneyNumber && (
+          <div className="pt-2 border-t border-zinc-100 flex flex-wrap items-center gap-x-6 gap-y-1 text-[11px] text-zinc-600">
             <span>
-              Numéro direct affiché aux livreurs &amp; clients :{' '}
+              Numéro Orange Money de recharge livreurs :{' '}
               <strong className="font-mono text-zinc-950">{policy.ownerOrangeMoneyNumber}</strong>
             </span>
-          )}
-        </div>
+          </div>
+        )}
       </div>
 
       {/* Inline Wallet Action Form (Top-Up or Payout) */}

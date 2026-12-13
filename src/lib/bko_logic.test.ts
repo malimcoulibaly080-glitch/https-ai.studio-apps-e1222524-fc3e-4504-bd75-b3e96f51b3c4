@@ -13,6 +13,13 @@ import {
   computePlatformRevenueSummary,
 } from './commission';
 import { Order, PaymentRecord, ExpenseRecord } from '../types';
+import {
+  isWithinMaliBounds,
+  interpolateCoordinates,
+  computeBearingDegrees,
+  validateTelemetrySample,
+  shouldRecomputeRoute,
+} from './geolocation';
 
 test('formatFCFA formats amounts cleanly with Mali currency symbol', () => {
   assert.match(formatFCFA(1500), /1.*500 FCFA/);
@@ -1194,6 +1201,112 @@ test('80/20 commission split, courier prepaid wallet ledger & cash lock behave a
   });
   assert.equal(omAllowed.allowed, true);
 });
+
+test('Phase 2 & 3 GPS helpers validate Mali bounds, bearing, interpolation, anti-spoofing, and route throttle', () => {
+  assert.equal(isWithinMaliBounds(12.6392, -8.0029), true);
+  assert.equal(isWithinMaliBounds(48.8566, 2.3522), false);
+  assert.equal(isWithinMaliBounds(Number.NaN, -8.0), false);
+
+  const mid = interpolateCoordinates({ lat: 12.6, lng: -8.0 }, { lat: 12.7, lng: -7.9 }, 0.5);
+  assert.ok(Math.abs(mid.lat - 12.65) < 1e-6);
+  assert.ok(Math.abs(mid.lng - -7.95) < 1e-6);
+
+  const clamped = interpolateCoordinates({ lat: 12.6, lng: -8.0 }, { lat: 12.7, lng: -7.9 }, 2.5);
+  assert.equal(clamped.lat, 12.7);
+  assert.equal(clamped.lng, -7.9);
+
+  const northBearing = computeBearingDegrees({ lat: 12.6, lng: -8.0 }, { lat: 12.65, lng: -8.0 });
+  assert.ok(northBearing < 1 || northBearing > 359);
+
+  const eastBearing = computeBearingDegrees({ lat: 12.6, lng: -8.0 }, { lat: 12.6, lng: -7.95 });
+  assert.ok(eastBearing >= 88 && eastBearing <= 92);
+
+  const nowMs = Date.UTC(2026, 11, 12, 12, 0, 0);
+  const validSample = validateTelemetrySample(
+    {
+      lat: 12.6355,
+      lng: -8.0211,
+      heading: 85,
+      speedKmh: 34,
+      accuracyMeters: 10,
+      recordedAt: nowMs - 1000,
+      isBackground: true,
+    },
+    null,
+    nowMs
+  );
+  assert.equal(validSample.valid, true);
+  assert.equal(validSample.sanitized?.isBackground, true);
+
+  assert.equal(
+    validateTelemetrySample({ lat: 48.8566, lng: 2.3522 }, null, nowMs).reason,
+    'OUT_OF_SERVICE_BOUNDS'
+  );
+  assert.equal(
+    validateTelemetrySample({ lat: 12.6355, lng: -8.0211, speedKmh: 240 }, null, nowMs).reason,
+    'UNREALISTIC_SPEED'
+  );
+  assert.equal(
+    validateTelemetrySample({ lat: 12.6355, lng: -8.0211, recordedAt: nowMs + 120_000 }, null, nowMs).reason,
+    'FUTURE_TIMESTAMP'
+  );
+
+  const teleportRes = validateTelemetrySample(
+    {
+      lat: 16.271,
+      lng: -0.044,
+      accuracyMeters: 15,
+      recordedAt: nowMs + 5000,
+    },
+    {
+      lat: 12.6355,
+      lng: -8.0211,
+      accuracyMeters: 12,
+      recordedAt: new Date(nowMs).toISOString(),
+    },
+    nowMs + 5000
+  );
+  assert.equal(teleportRes.valid, false);
+  assert.equal(teleportRes.reason, 'IMPLAUSIBLE_TELEPORT');
+
+  assert.equal(
+    shouldRecomputeRoute({
+      lastCoords: null,
+      currentCoords: { lat: 12.63, lng: -8.02 },
+      lastComputedAtMs: 0,
+      nowMs,
+    }),
+    true
+  );
+  assert.equal(
+    shouldRecomputeRoute({
+      lastCoords: { lat: 12.63, lng: -8.02 },
+      currentCoords: { lat: 12.64, lng: -8.02 },
+      lastComputedAtMs: nowMs - 10_000,
+      nowMs,
+    }),
+    false
+  );
+  assert.equal(
+    shouldRecomputeRoute({
+      lastCoords: { lat: 12.63, lng: -8.02 },
+      currentCoords: { lat: 12.6302, lng: -8.0201 },
+      lastComputedAtMs: nowMs - 60_000,
+      nowMs,
+    }),
+    false
+  );
+  assert.equal(
+    shouldRecomputeRoute({
+      lastCoords: { lat: 12.63, lng: -8.02 },
+      currentCoords: { lat: 12.635, lng: -8.02 },
+      lastComputedAtMs: nowMs - 60_000,
+      nowMs,
+    }),
+    true
+  );
+});
+
 
 
 

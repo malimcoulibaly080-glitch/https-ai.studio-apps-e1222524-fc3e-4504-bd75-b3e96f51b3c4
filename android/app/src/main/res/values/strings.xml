@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">BKO-Livraison</string>
+    <string name="title_activity_main">BKO-Livraison</string>
+    <string name="package_name">ml.bkolivraison.app</string>
+    <string name="custom_url_scheme">ml.bkolivraison.app</string>
+</resources>

@@ -18,6 +18,12 @@ import {
   haversineDistanceKm,
   isValidCoordinatePair,
 } from '../../lib/geolocation';
+import { apiFetch, isCapacitorNativeRuntime } from '../../lib/apiClient';
+import {
+  openNativeLocationSettings,
+  requestCurrentGpsPosition,
+  startCourierGpsTracking,
+} from '../../lib/nativeGps';
 import { DeliveryLiveMap } from '../../components/maps/DeliveryLiveMap';
 import {
   Bike,
@@ -48,11 +54,13 @@ export const CourierPortal: React.FC = () => {
   const {
     orders,
     couriers,
+    liveLocationsByCourierId,
     updateOrderStatus,
     acceptMission,
     confirmDeliveryOtp,
     setCourierOnline,
     updateCourierLocation,
+    sendCourierLocationBatch,
     refreshFromSupabase,
   } = useData();
 
@@ -60,6 +68,8 @@ export const CourierPortal: React.FC = () => {
   const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [isGpsSharingEnabled, setIsGpsSharingEnabled] = useState(false);
   const [gpsNotice, setGpsNotice] = useState<string | null>(null);
+  const [gpsMode, setGpsMode] = useState<'native-background' | 'web-foreground' | 'stopped' | 'error'>('stopped');
+  const [gpsQueuedCount, setGpsQueuedCount] = useState(0);
   const [expandedAvailableMapOrderId, setExpandedAvailableMapOrderId] = useState<string | null>(null);
   const [walletLedger, setWalletLedger] = useState<CourierFinancialLedger | null>(null);
   const [walletEvents, setWalletEvents] = useState<CourierWalletEvent[]>([]);
@@ -75,7 +85,7 @@ export const CourierPortal: React.FC = () => {
     const token = await getAuthToken();
     if (!token) return;
     try {
-      const res = await fetch('/api/wallet/summary', {
+      const res = await apiFetch('/api/wallet/summary', {
         headers: { Authorization: `Bearer ${token}` },
       });
       const data = await res.json().catch(() => ({}));
@@ -111,57 +121,71 @@ export const CourierPortal: React.FC = () => {
   const isApproved = canCourierAcceptMissions(activeCourier);
   const commissionRate = (activeCourier?.commission_rate_percent || DEFAULT_COURIER_COMMISSION_PERCENT) / 100;
 
-  // Live GPS position sharing for approved online couriers
+  // Live GPS position sharing (Capacitor Background Geolocation on native + Web Geolocation fallback)
   React.useEffect(() => {
     if (!isApproved || !isGpsSharingEnabled) return;
-    if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      setGpsNotice('Géolocalisation non supportée par ce navigateur.');
-      return;
-    }
+    let cancelled = false;
+    let stopTracking: (() => Promise<void>) | undefined;
 
-    let lastSentAt = 0;
-    const watchId = navigator.geolocation.watchPosition(
-      (pos) => {
-        const now = Date.now();
-        if (now - lastSentAt < 10000) return;
-        lastSentAt = now;
-        const lat = Number(pos.coords.latitude.toFixed(6));
-        const lng = Number(pos.coords.longitude.toFixed(6));
-        updateCourierLocation(lat, lng);
-        setGpsNotice(`GPS actif (${lat.toFixed(4)}, ${lng.toFixed(4)})`);
+    void startCourierGpsTracking({
+      onFix: (point) =>
+        updateCourierLocation(point.lat, point.lng, {
+          heading: point.heading,
+          speedKmh: point.speedKmh,
+          accuracyMeters: point.accuracyMeters,
+          recordedAt: point.recordedAt,
+          isBackground: point.isBackground,
+        }),
+      onBatchFlush: (points) => sendCourierLocationBatch(points),
+      onStatusChange: (status) => {
+        if (cancelled) return;
+        setGpsMode(status.mode);
+        setGpsQueuedCount(status.queuedCount);
+        setGpsNotice(status.message);
       },
-      () => {
-        setGpsNotice('Signal GPS indisponible ou permission refusée.');
-      },
-      { enableHighAccuracy: true, maximumAge: 10000, timeout: 12000 }
-    );
+    }).then((stopFn) => {
+      if (cancelled) {
+        void stopFn();
+      } else {
+        stopTracking = stopFn;
+      }
+    });
 
     return () => {
-      navigator.geolocation.clearWatch(watchId);
+      cancelled = true;
+      if (stopTracking) {
+        void stopTracking();
+      }
     };
-  }, [isApproved, isGpsSharingEnabled, updateCourierLocation]);
+  }, [isApproved, isGpsSharingEnabled, updateCourierLocation, sendCourierLocationBatch]);
 
-  const handleManualGpsRefresh = () => {
-    if (!navigator.geolocation) {
-      setGpsNotice('Géolocalisation non disponible.');
+  const handleManualGpsRefresh = async () => {
+    const gpsRes = await requestCurrentGpsPosition();
+    if (!gpsRes.ok || !gpsRes.point) {
+      setGpsMode('error');
+      setGpsNotice(
+        gpsRes.errorMessage ||
+          'Autorisation GPS refusée. Distance estimée depuis votre commune.'
+      );
       return;
     }
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        const lat = Number(pos.coords.latitude.toFixed(6));
-        const lng = Number(pos.coords.longitude.toFixed(6));
-        await updateCourierLocation(lat, lng);
-        setIsGpsSharingEnabled(true);
-        setGpsNotice(`Position actualisée (${lat.toFixed(4)}, ${lng.toFixed(4)})`);
-      },
-      () => {
-        setGpsNotice('Autorisation GPS refusée. Distance estimée depuis votre commune.');
-      },
-      { enableHighAccuracy: true, timeout: 10000, maximumAge: 10000 }
-    );
+
+    const pt = gpsRes.point;
+    await updateCourierLocation(pt.lat, pt.lng, {
+      heading: pt.heading,
+      speedKmh: pt.speedKmh,
+      accuracyMeters: pt.accuracyMeters,
+      recordedAt: pt.recordedAt,
+      isBackground: pt.isBackground,
+    });
+    setIsGpsSharingEnabled(true);
+    setGpsNotice(`Position actualisée (${pt.lat.toFixed(4)}, ${pt.lng.toFixed(4)})`);
   };
 
-  const courierCurrentCoords = isValidCoordinatePair(activeCourier?.current_lat, activeCourier?.current_lng)
+  const liveCourierLoc = activeCourier ? liveLocationsByCourierId[activeCourier.id] : undefined;
+  const courierCurrentCoords = isValidCoordinatePair(liveCourierLoc?.lat, liveCourierLoc?.lng)
+    ? { lat: Number(liveCourierLoc!.lat), lng: Number(liveCourierLoc!.lng) }
+    : isValidCoordinatePair(activeCourier?.current_lat, activeCourier?.current_lng)
     ? { lat: Number(activeCourier!.current_lat), lng: Number(activeCourier!.current_lng) }
     : activeCourier?.commune
     ? getCoordinatesForZone(activeCourier.commune)
@@ -419,8 +443,31 @@ export const CourierPortal: React.FC = () => {
                   Terrain, {firstName}
                 </h1>
 
-                {gpsNotice && (
-                  <p className="text-[11px] font-mono text-zinc-400 truncate">{gpsNotice}</p>
+                {(gpsNotice || gpsQueuedCount > 0) && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {gpsNotice && (
+                      <p className="text-[11px] font-mono text-zinc-400 truncate">{gpsNotice}</p>
+                    )}
+                    {gpsMode === 'native-background' && isGpsSharingEnabled && (
+                      <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 text-[10px] font-bold">
+                        Arrière-plan actif
+                      </span>
+                    )}
+                    {gpsQueuedCount > 0 && (
+                      <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[10px] font-mono font-bold">
+                        {gpsQueuedCount} pt(s) en file hors-ligne
+                      </span>
+                    )}
+                    {gpsMode === 'error' && isCapacitorNativeRuntime() && (
+                      <button
+                        type="button"
+                        onClick={() => void openNativeLocationSettings()}
+                        className="text-[11px] font-bold text-[#FF4D00] underline"
+                      >
+                        Ouvrir réglages GPS
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             </div>
@@ -704,6 +751,9 @@ export const CourierPortal: React.FC = () => {
                             deliveryLng={ord.delivery_lng}
                             courierLat={courierCurrentCoords?.lat}
                             courierLng={courierCurrentCoords?.lng}
+                            courierHeading={liveCourierLoc?.heading ?? activeCourier.current_heading}
+                            courierSpeedKmh={liveCourierLoc?.speed_kmh ?? activeCourier.current_speed_kmh}
+                            courierUpdatedAt={liveCourierLoc?.recorded_at ?? activeCourier.last_location_at}
                             courierName={activeCourier.full_name}
                             heightClass="h-44"
                           />
@@ -836,6 +886,9 @@ export const CourierPortal: React.FC = () => {
                         deliveryLng={ord.delivery_lng}
                         courierLat={courierCurrentCoords?.lat}
                         courierLng={courierCurrentCoords?.lng}
+                        courierHeading={liveCourierLoc?.heading ?? activeCourier.current_heading}
+                        courierSpeedKmh={liveCourierLoc?.speed_kmh ?? activeCourier.current_speed_kmh}
+                        courierUpdatedAt={liveCourierLoc?.recorded_at ?? activeCourier.last_location_at}
                         courierName={activeCourier.full_name}
                         heightClass="h-48"
                         showNavigationButtons
@@ -1052,7 +1105,7 @@ export const CourierPortal: React.FC = () => {
                         <p className="text-zinc-800 font-semibold mt-0.5 truncate">
                           {ord.pickup_quartier} → {ord.delivery_quartier} ·{' '}
                           <span className="text-zinc-500 uppercase font-normal">
-                            {ord.payment_method.replace('_', ' ')}
+                            Espèces
                           </span>
                         </p>
                       </div>

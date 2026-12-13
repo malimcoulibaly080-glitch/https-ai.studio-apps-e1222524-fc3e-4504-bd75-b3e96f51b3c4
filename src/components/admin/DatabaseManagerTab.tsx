@@ -17,6 +17,7 @@ import {
   Lock,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
+import { apiFetch } from '../../lib/apiClient';
 
 interface ColumnMeta {
   name: string;
@@ -102,7 +103,7 @@ export const DatabaseManagerTab: React.FC = () => {
     if (!token) return;
     setLoadingOverview(true);
     try {
-      const res = await fetch('/api/admin/db/overview', {
+      const res = await apiFetch('/api/admin/db/overview', {
         headers: { Authorization: `Bearer ${token}` },
       });
       const data = await res.json();
@@ -137,7 +138,7 @@ export const DatabaseManagerTab: React.FC = () => {
         params.set('filterValue', filterValue.trim());
       }
 
-      const res = await fetch(`/api/admin/db/rows?${params.toString()}`, {
+      const res = await apiFetch(`/api/admin/db/rows?${params.toString()}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
       const data = await res.json();
@@ -203,7 +204,7 @@ export const DatabaseManagerTab: React.FC = () => {
     if (!token) return;
     setFeedback(null);
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/admin/db/export-csv?table=${encodeURIComponent(selectedTable)}`,
         {
           headers: { Authorization: `Bearer ${token}` },
@@ -252,7 +253,7 @@ export const DatabaseManagerTab: React.FC = () => {
     setSubmittingEdit(true);
     setFeedback(null);
     try {
-      const res = await fetch('/api/admin/db/row', {
+      const res = await apiFetch('/api/admin/db/row', {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
@@ -294,7 +295,7 @@ export const DatabaseManagerTab: React.FC = () => {
     setSubmittingDelete(true);
     setFeedback(null);
     try {
-      const res = await fetch('/api/admin/db/row', {
+      const res = await apiFetch('/api/admin/db/row', {
         method: 'DELETE',
         headers: {
           'Content-Type': 'application/json',

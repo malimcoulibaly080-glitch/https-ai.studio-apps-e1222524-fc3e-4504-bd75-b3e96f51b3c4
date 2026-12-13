@@ -39,6 +39,8 @@ export default defineConfig(() => {
     ? dotEnv.VITE_SUPABASE_ANON_KEY.trim()
     : '';
 
+  const isCapacitorBuild = process.env.CAPACITOR_BUILD === 'true';
+
   return {
     define: {
       ...(resolvedUrl ? { 'import.meta.env.VITE_SUPABASE_URL': JSON.stringify(resolvedUrl) } : {}),
@@ -50,36 +52,41 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
-      VitePWA({
-        registerType: 'autoUpdate',
-        includeAssets: ['icon.svg'],
-        manifest: {
-          id: '/',
-          name: 'BKO-Livraison - Gestion Logistique Bamako',
-          short_name: 'BKOLivraison',
-          description: 'Plateforme professionnelle de gestion de livraison et logistique urbaine à Bamako, Mali.',
-          theme_color: '#0B192C',
-          background_color: '#0B192C',
-          display: 'standalone',
-          start_url: '/',
-          scope: '/',
-          icons: [
-            {
-              src: '/icon.svg',
-              sizes: '512x512',
-              type: 'image/svg+xml',
-              purpose: 'any',
-            },
-          ],
-        },
-        workbox: {
-          globPatterns: ['**/*.{js,css,html,svg,png,ico}'],
-          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-        },
-        devOptions: {
-          enabled: false,
-        },
-      }),
+      ...(!isCapacitorBuild
+        ? [
+            VitePWA({
+              registerType: 'autoUpdate',
+              includeAssets: ['icon.svg'],
+              manifest: {
+                id: '/',
+                name: 'BKO-Livraison - Gestion Logistique Bamako',
+                short_name: 'BKOLivraison',
+                description:
+                  'Plateforme professionnelle de gestion de livraison et logistique urbaine à Bamako, Mali.',
+                theme_color: '#0B192C',
+                background_color: '#0B192C',
+                display: 'standalone',
+                start_url: '/',
+                scope: '/',
+                icons: [
+                  {
+                    src: '/icon.svg',
+                    sizes: '512x512',
+                    type: 'image/svg+xml',
+                    purpose: 'any',
+                  },
+                ],
+              },
+              workbox: {
+                globPatterns: ['**/*.{js,css,html,svg,png,ico}'],
+                maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
+              },
+              devOptions: {
+                enabled: false,
+              },
+            }),
+          ]
+        : []),
     ],
     resolve: {
       alias: {

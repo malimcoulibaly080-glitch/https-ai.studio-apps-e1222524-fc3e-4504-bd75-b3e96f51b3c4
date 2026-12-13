@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { HelpCircle, ChevronDown, RefreshCw, Send, AlertCircle } from 'lucide-react';
 import type { FaqFilter, FaqItem } from '../../lib/faq';
+import { apiFetch } from '../../lib/apiClient';
 
 const FILTER_OPTIONS: { id: FaqFilter; label: string }[] = [
   { id: 'all', label: 'Tout' },
@@ -37,7 +38,7 @@ export const DynamicFaqSection: React.FC = () => {
         if (customQuestion) params.set('q', customQuestion);
         if (refresh) params.set('refresh', '1');
 
-        const res = await fetch(`/api/faq?${params.toString()}`);
+        const res = await apiFetch(`/api/faq?${params.toString()}`);
         const data = await res.json().catch(() => ({}));
 
         if (!res.ok || !data?.success || !Array.isArray(data.items)) {
@@ -144,7 +145,7 @@ export const DynamicFaqSection: React.FC = () => {
               setActiveQuery('');
             }
           }}
-          placeholder="Ex: Comment valider mon compte livreur ou payer par Orange Money ?"
+          placeholder="Ex: Comment valider mon compte livreur ou suivre un colis ?"
           className="flex-1 min-w-0 px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-white placeholder:text-slate-500 outline-hidden focus:border-orange-500"
         />
         <button
