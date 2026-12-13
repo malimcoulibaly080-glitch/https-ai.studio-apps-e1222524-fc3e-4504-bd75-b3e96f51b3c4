@@ -1,4 +1,4 @@
-import type { OrderStatus } from '../types/index.ts';
+import type { OrderServiceType, OrderStatus, TaxiVehiclePreference } from '../types/index.ts';
 
 /**
  * Generates an official BKO-Livraison unique tracking code.
@@ -21,6 +21,110 @@ export const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
   livree: 'Livrée avec succès',
   annulee: 'Annulée',
 };
+
+export const ORDER_TAXI_STATUS_LABELS: Record<OrderStatus, string> = {
+  en_attente: 'En attente de chauffeur',
+  confirmee: 'Course confirmée',
+  livreur_affecte: 'Chauffeur en route',
+  recuperation_effectuee: 'Passager à bord',
+  en_livraison: 'Trajet Taxi en cours',
+  livree: 'Course Taxi terminée',
+  annulee: 'Annulée',
+};
+
+export function getOrderStatusLabel(
+  status: OrderStatus | string,
+  serviceType: OrderServiceType = 'livraison'
+): string {
+  if (serviceType === 'transport_taxi') {
+    return ORDER_TAXI_STATUS_LABELS[status as OrderStatus] || ORDER_STATUS_LABELS[status as OrderStatus] || String(status);
+  }
+  return ORDER_STATUS_LABELS[status as OrderStatus] || String(status);
+}
+
+const TAXI_DESC_PREFIX_REGEX = /^\[TAXI\s*·\s*(\d+)\s*pass\.\s*·\s*(Moto-Taxi|Tricycle|Taxi Voiture|Voiture|Moto)\]\s*/i;
+
+export function normalizeTaxiVehiclePreference(raw?: string | null): TaxiVehiclePreference {
+  const v = String(raw || '').trim().toLowerCase();
+  if (v === 'moto' || v === 'moto-taxi' || v === 'moto_taxi') return 'moto';
+  if (v === 'tricycle') return 'tricycle';
+  return 'voiture';
+}
+
+export function getTaxiVehicleDisplayLabel(pref: TaxiVehiclePreference): string {
+  if (pref === 'moto') return 'Moto-Taxi';
+  if (pref === 'tricycle') return 'Tricycle';
+  return 'Taxi Voiture';
+}
+
+export function buildTaxiOrderDescription(
+  rawNote: string | undefined,
+  passengerCount: number = 1,
+  vehiclePreference: TaxiVehiclePreference = 'voiture'
+): string {
+  const cleanRaw = String(rawNote || '').replace(TAXI_DESC_PREFIX_REGEX, '').trim();
+  const safeVehicle = normalizeTaxiVehiclePreference(vehiclePreference);
+  const maxPass = safeVehicle === 'moto' ? 1 : safeVehicle === 'tricycle' ? 3 : 4;
+  const safeCount = Math.min(maxPass, Math.max(1, Math.round(Number(passengerCount) || 1)));
+  const prefix = `[TAXI · ${safeCount} pass. · ${getTaxiVehicleDisplayLabel(safeVehicle)}]`;
+  if (!cleanRaw) {
+    return `${prefix} Course transport passagers`;
+  }
+  return `${prefix} ${cleanRaw}`;
+}
+
+export function parseOrderServiceInfo(order: {
+  service_type?: OrderServiceType | string | null;
+  passenger_count?: number | null;
+  ride_vehicle_preference?: TaxiVehiclePreference | string | null;
+  parcel_description?: string | null;
+}): {
+  serviceType: OrderServiceType;
+  isTaxi: boolean;
+  passengerCount: number;
+  vehiclePreference: TaxiVehiclePreference;
+  vehicleLabel: string;
+  cleanDescription: string;
+} {
+  const desc = String(order?.parcel_description || '').trim();
+  const match = desc.match(TAXI_DESC_PREFIX_REGEX);
+  const isTaxi = order?.service_type === 'transport_taxi' || Boolean(match);
+
+  if (!isTaxi) {
+    return {
+      serviceType: 'livraison',
+      isTaxi: false,
+      passengerCount: 1,
+      vehiclePreference: 'moto',
+      vehicleLabel: 'Livraison Colis',
+      cleanDescription: desc,
+    };
+  }
+
+  const parsedVehicle = order?.ride_vehicle_preference
+    ? normalizeTaxiVehiclePreference(String(order.ride_vehicle_preference))
+    : match?.[2]
+    ? normalizeTaxiVehiclePreference(match[2])
+    : 'voiture';
+  const maxPass = parsedVehicle === 'moto' ? 1 : parsedVehicle === 'tricycle' ? 3 : 4;
+  const rawCount =
+    typeof order?.passenger_count === 'number' && order.passenger_count > 0
+      ? order.passenger_count
+      : match?.[1]
+      ? Number(match[1])
+      : 1;
+  const passengerCount = Math.min(maxPass, Math.max(1, Math.round(rawCount || 1)));
+  const stripped = desc.replace(TAXI_DESC_PREFIX_REGEX, '').trim();
+
+  return {
+    serviceType: 'transport_taxi',
+    isTaxi: true,
+    passengerCount,
+    vehiclePreference: parsedVehicle,
+    vehicleLabel: getTaxiVehicleDisplayLabel(parsedVehicle),
+    cleanDescription: stripped || `Transport ${passengerCount} passager${passengerCount > 1 ? 's' : ''} (${getTaxiVehicleDisplayLabel(parsedVehicle)})`,
+  };
+}
 
 export const ORDER_STATUS_STEPS: OrderStatus[] = [
   'en_attente',

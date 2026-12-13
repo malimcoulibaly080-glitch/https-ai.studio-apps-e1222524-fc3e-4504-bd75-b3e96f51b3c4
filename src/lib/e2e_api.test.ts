@@ -1591,6 +1591,78 @@ test('E2E HTTP Lifecycle & Security Hardening Tests (Auth, RBAC, RLS isolation, 
       headers: { Origin: 'https://evil-attacker.example' },
     });
     assert.equal(evilCorsRes.headers.get('access-control-allow-origin'), null);
+
+    // 27. Cycle complet Taxi / Transport de passagers (création sans contact destination, tarif serveur, suivi, acceptation, OTP)
+    const taxiCreateRes = await post(
+      '/api/orders/create',
+      {
+        service_type: 'transport_taxi',
+        passenger_count: 3,
+        ride_vehicle_preference: 'voiture',
+        pickup_commune: 'Commune IV',
+        pickup_quartier: 'Hamdallaye ACI 2000',
+        pickup_address: 'Devant Hôtel Radisson',
+        pickup_contact_name: 'Aminata Diallo',
+        pickup_contact_phone: '+223 76 44 55 66',
+        delivery_commune: 'Commune V',
+        delivery_quartier: 'Badalabougou',
+        delivery_address: 'Pont des Martyrs sud',
+        parcel_description: 'Avec 1 valise cabine',
+        payment_method: 'especes',
+      },
+      clientToken
+    );
+    assert.equal(taxiCreateRes.status, 201);
+    const taxiOrder = taxiCreateRes.data.order;
+    assert.equal(taxiOrder.service_type, 'transport_taxi');
+    assert.equal(taxiOrder.passenger_count, 3);
+    assert.equal(taxiOrder.ride_vehicle_preference, 'voiture');
+    // Commune IV -> Commune V (2000) + Voiture (500) + 3e passager (250) = 2750 FCFA
+    assert.equal(taxiOrder.delivery_fee_fcfa, 2750);
+    // Destination contact falls back cleanly to passenger contact
+    assert.equal(taxiOrder.delivery_contact_name, 'Aminata Diallo');
+    assert.equal(taxiOrder.delivery_contact_phone, '+223 76 44 55 66');
+
+    const taxiTrackRes = await get(`/api/tracking/${encodeURIComponent(taxiOrder.tracking_number)}`, clientToken);
+    assert.equal(taxiTrackRes.status, 200);
+    assert.equal(taxiTrackRes.data.found, true);
+    assert.equal(taxiTrackRes.data.service_type, 'transport_taxi');
+    assert.equal(taxiTrackRes.data.passenger_count, 3);
+    assert.equal(taxiTrackRes.data.ride_vehicle_preference, 'voiture');
+
+    const taxiAcceptRes = await post(
+      '/api/orders/accept-mission',
+      { orderId: taxiOrder.id, courierId: courier2Id },
+      c2Token
+    );
+    assert.equal(taxiAcceptRes.status, 200);
+    assert.equal(taxiAcceptRes.data.order.service_type, 'transport_taxi');
+    assert.equal(taxiAcceptRes.data.order.otp_code, undefined);
+
+    const taxiPickupRes = await post(
+      '/api/orders/update-status',
+      { orderId: taxiOrder.id, courierId: courier2Id, newStatus: 'recuperation_effectuee' },
+      c2Token
+    );
+    assert.equal(taxiPickupRes.status, 200);
+    assert.equal(taxiPickupRes.data.order.status, 'recuperation_effectuee');
+
+    const taxiTransitRes = await post(
+      '/api/orders/update-status',
+      { orderId: taxiOrder.id, courierId: courier2Id, newStatus: 'en_livraison' },
+      c2Token
+    );
+    assert.equal(taxiTransitRes.status, 200);
+
+    const taxiOtpRes = await post(
+      '/api/orders/confirm-delivery-otp',
+      { orderId: taxiOrder.id, courierId: courier2Id, otpCode: taxiOrder.otp_code },
+      c2Token
+    );
+    assert.equal(taxiOtpRes.status, 200);
+    assert.equal(taxiOtpRes.data.order.status, 'livree');
+    // 80% of 2750 FCFA = 2200 FCFA
+    assert.equal(taxiOtpRes.data.courierEarningsFcfa, 2200);
   } finally {
     if (prevSmsWebhookUrl === undefined) {
       delete process.env.SMS_WEBHOOK_URL;

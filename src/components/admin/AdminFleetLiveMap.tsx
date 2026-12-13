@@ -12,7 +12,7 @@ import {
   BAMAKO_CENTER,
   isValidCoordinatePair,
 } from '../../lib/geolocation';
-import { ORDER_STATUS_LABELS } from '../../lib/tracking';
+import { getOrderStatusLabel, parseOrderServiceInfo } from '../../lib/tracking';
 import type { CourierLiveLocation, CourierProfile, Order } from '../../types';
 import {
   Bike,
@@ -99,7 +99,7 @@ const FleetCourierMarker: React.FC<{
             </p>
             <p className="text-[11px] text-slate-700">
               {entry.activeOrder
-                ? `Course ${entry.activeOrder.tracking_number} (${ORDER_STATUS_LABELS[entry.activeOrder.status]})`
+                ? `${parseOrderServiceInfo(entry.activeOrder).isTaxi ? 'Taxi' : 'Course'} ${entry.activeOrder.tracking_number} (${getOrderStatusLabel(entry.activeOrder.status, parseOrderServiceInfo(entry.activeOrder).serviceType)})`
                 : entry.isOnline
                 ? 'Disponible en ligne'
                 : 'Hors ligne'}

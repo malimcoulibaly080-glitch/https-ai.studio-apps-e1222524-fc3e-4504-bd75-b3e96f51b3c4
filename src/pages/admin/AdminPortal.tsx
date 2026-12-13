@@ -3,7 +3,7 @@ import { motion } from 'motion/react';
 import { useAuth } from '../../context/AuthContext';
 import { useData } from '../../context/DataContext';
 import { formatFCFA } from '../../lib/currency';
-import { ORDER_STATUS_LABELS } from '../../lib/tracking';
+import { getOrderStatusLabel, parseOrderServiceInfo } from '../../lib/tracking';
 import { generateCSVExport } from '../../lib/accounting';
 import { canAccessSpace } from '../../lib/security';
 import { isValidOtpCodeFormat, normalizePhoneE164 } from '../../lib/authVerification';
@@ -44,7 +44,7 @@ import {
   ChevronRight,
   Smartphone,
 } from 'lucide-react';
-import { AuditLogEntry, ClientProfile, CourierProfile, ExpenseCategory } from '../../types';
+import { AuditLogEntry, ClientProfile, CourierProfile, ExpenseCategory, OrderServiceType } from '../../types';
 
 type AdminTab =
   | 'dashboard'
@@ -130,6 +130,7 @@ export const AdminPortal: React.FC = () => {
   const [activeTab, setActiveTab] = useState<AdminTab>('dashboard');
 
   const [orderFilter, setOrderFilter] = useState<string>('all');
+  const [orderServiceFilter, setOrderServiceFilter] = useState<'all' | OrderServiceType>('all');
   const [courierStatusFilter, setCourierStatusFilter] = useState<string>('all');
   const [courierSearchQuery, setCourierSearchQuery] = useState('');
   const [applicationFilter, setApplicationFilter] = useState<'pending_all' | 'en_attente' | 'info_requise' | 'rejete'>('pending_all');
@@ -472,13 +473,16 @@ export const AdminPortal: React.FC = () => {
   // Filtered lists
   const filteredOrders = orders.filter((o) => {
     const matchesFilter = orderFilter === 'all' || o.status === orderFilter;
+    const matchesService =
+      orderServiceFilter === 'all' ||
+      parseOrderServiceInfo(o).serviceType === orderServiceFilter;
     const matchesSearch =
       !searchQuery ||
       o.tracking_number.toLowerCase().includes(searchQuery.toLowerCase()) ||
       o.client_name.toLowerCase().includes(searchQuery.toLowerCase()) ||
       o.pickup_quartier.toLowerCase().includes(searchQuery.toLowerCase()) ||
       o.delivery_quartier.toLowerCase().includes(searchQuery.toLowerCase());
-    return matchesFilter && matchesSearch;
+    return matchesFilter && matchesService && matchesSearch;
   });
 
   const pendingCouriers = couriers.filter(
@@ -1181,22 +1185,32 @@ export const AdminPortal: React.FC = () => {
                   <p className="text-xs text-zinc-500 py-2">Aucune mission en transit actuellement.</p>
                 ) : (
                   <div className="space-y-2">
-                    {inProgressOrders.map((o) => (
-                      <div
-                        key={o.id}
-                        className="p-3 bg-zinc-900 rounded-2xl border border-zinc-800 flex items-center justify-between text-xs"
-                      >
-                        <div>
-                          <span className="font-mono font-bold text-[#FF4D00]">{o.tracking_number}</span>
-                          <span className="text-zinc-300 text-[11px] block">
-                            {o.pickup_quartier} → {o.delivery_quartier} · {o.courier_name}
+                    {inProgressOrders.map((o) => {
+                      const oInfo = parseOrderServiceInfo(o);
+                      return (
+                        <div
+                          key={o.id}
+                          className="p-3 bg-zinc-900 rounded-2xl border border-zinc-800 flex items-center justify-between text-xs"
+                        >
+                          <div>
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono font-bold text-[#FF4D00]">{o.tracking_number}</span>
+                              {oInfo.isTaxi && (
+                                <span className="px-1.5 py-0.5 rounded bg-[#FF4D00]/20 text-[#FF4D00] text-[10px] font-bold">
+                                  Taxi · {oInfo.passengerCount} pass.
+                                </span>
+                              )}
+                            </div>
+                            <span className="text-zinc-300 text-[11px] block">
+                              {o.pickup_quartier} → {o.delivery_quartier} · {o.courier_name}
+                            </span>
+                          </div>
+                          <span className="text-[11px] font-bold text-white">
+                            {getOrderStatusLabel(o.status, oInfo.serviceType)}
                           </span>
                         </div>
-                        <span className="text-[11px] font-bold text-white">
-                          {ORDER_STATUS_LABELS[o.status]}
-                        </span>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1235,26 +1249,36 @@ export const AdminPortal: React.FC = () => {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-zinc-100 text-zinc-800">
-                      {orders.slice(0, 6).map((o) => (
-                        <tr key={o.id} className="hover:bg-zinc-50">
-                          <td className="py-3 px-3 font-mono font-bold text-[#FF4D00]">
-                            {o.tracking_number}
-                          </td>
-                          <td className="py-3 px-3 font-semibold">{o.client_name}</td>
-                          <td className="py-3 px-3">
-                            {o.delivery_commune} ({o.delivery_quartier})
-                          </td>
-                          <td className="py-3 px-3 font-mono font-bold tabular-nums">
-                            {formatFCFA(o.delivery_fee_fcfa)}
-                          </td>
-                          <td className="py-3 px-3">{o.courier_name || 'Non affecté'}</td>
-                          <td className="py-3 px-3">
-                            <span className="font-bold text-zinc-900">
-                              {ORDER_STATUS_LABELS[o.status]}
-                            </span>
-                          </td>
-                        </tr>
-                      ))}
+                      {orders.slice(0, 6).map((o) => {
+                        const oInfo = parseOrderServiceInfo(o);
+                        return (
+                          <tr key={o.id} className="hover:bg-zinc-50">
+                            <td className="py-3 px-3 font-mono font-bold text-[#FF4D00]">
+                              <div className="flex items-center gap-1.5">
+                                <span>{o.tracking_number}</span>
+                                {oInfo.isTaxi && (
+                                  <span className="px-1.5 py-0.5 rounded bg-[#FF4D00]/10 text-[#FF4D00] text-[10px] font-sans font-bold">
+                                    Taxi
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-3 px-3 font-semibold">{o.client_name}</td>
+                            <td className="py-3 px-3">
+                              {o.delivery_commune} ({o.delivery_quartier})
+                            </td>
+                            <td className="py-3 px-3 font-mono font-bold tabular-nums">
+                              {formatFCFA(o.delivery_fee_fcfa)}
+                            </td>
+                            <td className="py-3 px-3">{o.courier_name || 'Non affecté'}</td>
+                            <td className="py-3 px-3">
+                              <span className="font-bold text-zinc-900">
+                                {getOrderStatusLabel(o.status, oInfo.serviceType)}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -1842,7 +1866,7 @@ export const AdminPortal: React.FC = () => {
           >
             <div className="bg-zinc-950 border border-zinc-800 rounded-3xl p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-xl">
               <h2 className="text-base font-extrabold text-white">
-                Toutes les Commandes de Livraison ({orders.length})
+                Toutes les Commandes &amp; Courses Taxi ({filteredOrders.length})
               </h2>
               <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
                 <input
@@ -1850,8 +1874,17 @@ export const AdminPortal: React.FC = () => {
                   placeholder="Rechercher par N° ou nom..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  className="min-h-[40px] flex-1 sm:w-56 bg-zinc-900 border border-zinc-700 text-white rounded-xl px-3 py-2 text-xs outline-hidden focus:border-[#FF4D00]"
+                  className="min-h-[40px] flex-1 sm:w-52 bg-zinc-900 border border-zinc-700 text-white rounded-xl px-3 py-2 text-xs outline-hidden focus:border-[#FF4D00]"
                 />
+                <select
+                  value={orderServiceFilter}
+                  onChange={(e) => setOrderServiceFilter(e.target.value as 'all' | OrderServiceType)}
+                  className="min-h-[40px] bg-zinc-900 border border-zinc-700 text-white rounded-xl px-3 py-2 text-xs"
+                >
+                  <option value="all">Tous services</option>
+                  <option value="livraison">Colis uniquement</option>
+                  <option value="transport_taxi">Taxi / Passagers</option>
+                </select>
                 <select
                   value={orderFilter}
                   onChange={(e) => setOrderFilter(e.target.value)}
@@ -1861,9 +1894,9 @@ export const AdminPortal: React.FC = () => {
                   <option value="en_attente">En attente</option>
                   <option value="confirmee">Confirmée</option>
                   <option value="livreur_affecte">Livreur affecté</option>
-                  <option value="recuperation_effectuee">Colis ramassé</option>
-                  <option value="en_livraison">En livraison</option>
-                  <option value="livree">Livrée</option>
+                  <option value="recuperation_effectuee">Récupéré / Pris en charge</option>
+                  <option value="en_livraison">En route / En livraison</option>
+                  <option value="livree">Terminée / Livrée</option>
                   <option value="annulee">Annulée</option>
                 </select>
               </div>
@@ -1876,7 +1909,9 @@ export const AdminPortal: React.FC = () => {
               </div>
             ) : (
               <div className="space-y-3">
-                {filteredOrders.map((ord) => (
+                {filteredOrders.map((ord) => {
+                  const ordInfo = parseOrderServiceInfo(ord);
+                  return (
                   <article
                     key={ord.id}
                     className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl p-4 sm:p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 shadow-md"
@@ -1886,6 +1921,15 @@ export const AdminPortal: React.FC = () => {
                         <span className="font-mono font-black text-sm text-[#FF4D00]">
                           {ord.tracking_number}
                         </span>
+                        {ordInfo.isTaxi ? (
+                          <span className="px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-[#FF4D00]/10 text-[#FF4D00] border border-[#FF4D00]/30">
+                            Taxi · {ordInfo.passengerCount} pass. · {ordInfo.vehicleLabel}
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-zinc-100 text-zinc-700 border border-zinc-200">
+                            Colis
+                          </span>
+                        )}
                         <span
                           className={`px-2 py-0.5 rounded-md text-[10px] font-bold border ${
                             ord.status === 'livree'
@@ -1895,12 +1939,16 @@ export const AdminPortal: React.FC = () => {
                               : 'bg-zinc-950 text-white border-zinc-950'
                           }`}
                         >
-                          {ORDER_STATUS_LABELS[ord.status]}
+                          {getOrderStatusLabel(ord.status, ordInfo.serviceType)}
                         </span>
                       </div>
 
                       <p className="text-xs text-zinc-800">
-                        <strong className="text-zinc-950">{ord.client_name}</strong> : {ord.parcel_description}
+                        <strong className="text-zinc-950">{ord.client_name}</strong> :{' '}
+                        {ordInfo.cleanDescription ||
+                          (ordInfo.isTaxi
+                            ? `Transport passager (${ordInfo.passengerCount} pers.)`
+                            : ord.parcel_description)}
                       </p>
 
                       <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-600">
@@ -1950,7 +1998,8 @@ export const AdminPortal: React.FC = () => {
                       </div>
                     )}
                   </article>
-                ))}
+                  );
+                })}
               </div>
             )}
           </motion.div>

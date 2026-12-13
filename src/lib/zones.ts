@@ -109,6 +109,38 @@ export function estimateDeliveryFee(pickupCommune: string, deliveryCommune: stri
 
 export const estimateBamakoDeliveryFee = estimateDeliveryFee;
 
+export type TaxiRideVehicle = 'moto' | 'tricycle' | 'voiture';
+
+export const TAXI_VEHICLE_LABELS: Record<TaxiRideVehicle, string> = {
+  moto: 'Moto-Taxi',
+  tricycle: 'Tricycle',
+  voiture: 'Taxi Voiture',
+};
+
+/**
+ * Calculates Taxi / Passenger Transport fare in Bamako based on route zones,
+ * chosen vehicle class, and passenger count.
+ */
+export function estimateBamakoTaxiFee(
+  pickupCommune: string,
+  deliveryCommune: string,
+  passengerCount: number = 1,
+  vehiclePreference: TaxiRideVehicle = 'voiture'
+): number {
+  const baseRouteFee = estimateDeliveryFee(pickupCommune, deliveryCommune, 1);
+  const safeVehicle: TaxiRideVehicle =
+    vehiclePreference === 'moto' || vehiclePreference === 'tricycle' || vehiclePreference === 'voiture'
+      ? vehiclePreference
+      : 'voiture';
+  const maxPassengers = safeVehicle === 'moto' ? 1 : safeVehicle === 'tricycle' ? 3 : 4;
+  const safePassengers = Math.min(maxPassengers, Math.max(1, Math.round(Number(passengerCount) || 1)));
+
+  const vehicleSupplement = safeVehicle === 'moto' ? 0 : safeVehicle === 'tricycle' ? 250 : 500;
+  const extraPassengerFee = safePassengers > 2 ? (safePassengers - 2) * 250 : 0;
+
+  return baseRouteFee + vehicleSupplement + extraPassengerFee;
+}
+
 export interface BamakoDistanceEstimate {
   distanceKm: number;
   durationMin: number;

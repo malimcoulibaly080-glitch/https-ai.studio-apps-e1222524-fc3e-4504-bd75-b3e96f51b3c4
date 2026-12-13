@@ -4,6 +4,10 @@ export type CourierStatus = 'en_attente' | 'approuve' | 'rejete' | 'suspendu' | 
 
 export type VehicleType = 'moto' | 'tricycle' | 'voiture' | 'camionnette';
 
+export type OrderServiceType = 'livraison' | 'transport_taxi';
+
+export type TaxiVehiclePreference = 'moto' | 'tricycle' | 'voiture';
+
 export interface UserProfile {
   id: string;
   email?: string;
@@ -147,7 +151,10 @@ export interface Order {
   delivery_lat?: number;
   delivery_lng?: number;
 
-  // Spécifications du colis
+  // Spécifications du colis ou course Taxi / Passagers
+  service_type?: OrderServiceType;
+  passenger_count?: number;
+  ride_vehicle_preference?: TaxiVehiclePreference;
   parcel_description: string;
   parcel_weight_kg?: number;
   parcel_value_fcfa?: number; // Valeur marchande déclarée

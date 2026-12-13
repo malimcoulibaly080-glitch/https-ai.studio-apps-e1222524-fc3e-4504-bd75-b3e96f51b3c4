@@ -1,7 +1,7 @@
 import React from 'react';
 import { Order, PaymentRecord } from '../../types';
 import { formatFCFA } from '../../lib/currency';
-import { ORDER_STATUS_LABELS } from '../../lib/tracking';
+import { getOrderStatusLabel, parseOrderServiceInfo } from '../../lib/tracking';
 import { X, Printer, CheckCircle2, MapPin, Phone, ShieldCheck } from 'lucide-react';
 
 interface ReceiptModalProps {
@@ -19,6 +19,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ order, payment, isOp
   };
 
   const isPaid = order.payment_status === 'paye' || payment?.status === 'paye';
+  const info = parseOrderServiceInfo(order);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-xs overflow-y-auto print:p-0 print:bg-white">
@@ -27,7 +28,9 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ order, payment, isOp
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800 bg-slate-950/50 print:hidden">
           <div className="flex items-center gap-2">
             <ShieldCheck className="w-5 h-5 text-orange-500" />
-            <span className="text-sm font-semibold text-slate-200">Reçu Officiel de Livraison</span>
+            <span className="text-sm font-semibold text-slate-200">
+              {info.isTaxi ? 'Reçu Officiel Course Taxi' : 'Reçu Officiel de Livraison'}
+            </span>
           </div>
           <div className="flex items-center gap-2">
             <button
@@ -69,7 +72,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ order, payment, isOp
 
             <div className="text-right">
               <span className="inline-block px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider bg-orange-500/10 text-orange-400 border border-orange-500/30 print:border-gray-400 print:text-black">
-                {isPaid ? 'PAYÉ / REÇU' : 'FACTURE LIVRAISON'}
+                {isPaid ? 'PAYÉ / REÇU' : info.isTaxi ? 'FACTURE TAXI' : 'FACTURE LIVRAISON'}
               </span>
               <p className="text-xs text-slate-400 print:text-gray-600 mt-1.5">
                 Date : {new Date(order.created_at).toLocaleDateString('fr-FR')}
@@ -93,7 +96,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ order, payment, isOp
               </span>
               <span className="text-xs font-semibold text-emerald-400 print:text-emerald-700 inline-flex items-center gap-1">
                 <CheckCircle2 className="w-3.5 h-3.5" />
-                {ORDER_STATUS_LABELS[order.status] || order.status}
+                {getOrderStatusLabel(order.status, info.serviceType)}
               </span>
             </div>
           </div>
@@ -102,7 +105,8 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ order, payment, isOp
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
             <div className="p-3.5 rounded-xl bg-slate-950/40 print:bg-gray-50 border border-slate-800/60 print:border-gray-200">
               <span className="text-orange-400 print:text-black font-semibold flex items-center gap-1 mb-1.5">
-                <MapPin className="w-3.5 h-3.5" /> Point de Ramassage (Expéditeur)
+                <MapPin className="w-3.5 h-3.5" />{' '}
+                {info.isTaxi ? 'Prise en charge (Passager)' : 'Point de Ramassage (Expéditeur)'}
               </span>
               <p className="font-medium text-slate-200 print:text-black">{order.pickup_contact_name}</p>
               <p className="text-slate-400 print:text-gray-600">{order.pickup_commune} • {order.pickup_quartier}</p>
@@ -114,7 +118,8 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ order, payment, isOp
 
             <div className="p-3.5 rounded-xl bg-slate-950/40 print:bg-gray-50 border border-slate-800/60 print:border-gray-200">
               <span className="text-emerald-400 print:text-black font-semibold flex items-center gap-1 mb-1.5">
-                <MapPin className="w-3.5 h-3.5" /> Point de Livraison (Destinataire)
+                <MapPin className="w-3.5 h-3.5" />{' '}
+                {info.isTaxi ? 'Destination (Passager)' : 'Point de Livraison (Destinataire)'}
               </span>
               <p className="font-medium text-slate-200 print:text-black">{order.delivery_contact_name}</p>
               <p className="text-slate-400 print:text-gray-600">{order.delivery_commune} • {order.delivery_quartier}</p>
@@ -130,25 +135,36 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ order, payment, isOp
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-950/80 print:bg-gray-200 text-slate-400 print:text-black border-b border-slate-800 print:border-gray-300">
                 <tr>
-                  <th className="py-2.5 px-3 font-semibold">Description du Colis</th>
-                  <th className="py-2.5 px-3 font-semibold text-center">Poids</th>
+                  <th className="py-2.5 px-3 font-semibold">
+                    {info.isTaxi ? 'Description du Trajet Taxi' : 'Description du Colis'}
+                  </th>
+                  <th className="py-2.5 px-3 font-semibold text-center">
+                    {info.isTaxi ? 'Passagers / Véhicule' : 'Poids'}
+                  </th>
                   <th className="py-2.5 px-3 font-semibold text-right">Montant (FCFA)</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800 print:divide-gray-200 text-slate-300 print:text-black">
                 <tr>
                   <td className="py-3 px-3">
-                    <p className="font-medium text-white print:text-black">{order.parcel_description}</p>
+                    <p className="font-medium text-white print:text-black">
+                      {info.cleanDescription ||
+                        (info.isTaxi ? `Transport passager (${info.passengerCount} pers.)` : order.parcel_description)}
+                    </p>
                     <span className="text-[11px] text-slate-500 print:text-gray-500">
-                      Transport urbain intra-Bamako
+                      {info.isTaxi ? 'Course Taxi intra-Bamako' : 'Transport urbain intra-Bamako'}
                     </span>
                   </td>
-                  <td className="py-3 px-3 text-center">{order.parcel_weight_kg || 1} kg</td>
+                  <td className="py-3 px-3 text-center">
+                    {info.isTaxi
+                      ? `${info.passengerCount} pass. (${info.vehicleLabel})`
+                      : `${order.parcel_weight_kg || 1} kg`}
+                  </td>
                   <td className="py-3 px-3 text-right font-mono font-medium">
                     {formatFCFA(order.delivery_fee_fcfa)}
                   </td>
                 </tr>
-                {order.cod_amount_fcfa && order.cod_amount_fcfa > 0 ? (
+                {!info.isTaxi && order.cod_amount_fcfa && order.cod_amount_fcfa > 0 ? (
                   <tr>
                     <td className="py-2.5 px-3">
                       <span className="font-medium text-amber-300 print:text-black">
@@ -165,7 +181,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ order, payment, isOp
               <tfoot className="bg-slate-950/80 print:bg-gray-100 font-semibold border-t border-slate-800 print:border-gray-300">
                 <tr>
                   <td colSpan={2} className="py-3 px-3 text-slate-300 print:text-black">
-                    Frais de Livraison Totaux
+                    {info.isTaxi ? 'Frais de Course Totaux' : 'Frais de Livraison Totaux'}
                   </td>
                   <td className="py-3 px-3 text-right font-mono text-sm text-orange-400 print:text-black font-bold">
                     {formatFCFA(order.delivery_fee_fcfa)}

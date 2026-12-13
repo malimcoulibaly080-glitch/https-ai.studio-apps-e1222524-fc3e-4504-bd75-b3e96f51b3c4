@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { useData } from '../../context/DataContext';
 import { apiFetch } from '../../lib/apiClient';
-import { ORDER_STATUS_LABELS, ORDER_STATUS_COLORS, ORDER_STATUS_STEPS } from '../../lib/tracking';
+import { getOrderStatusLabel, parseOrderServiceInfo, ORDER_STATUS_COLORS, ORDER_STATUS_STEPS } from '../../lib/tracking';
 import { DeliveryLiveMap } from '../maps/DeliveryLiveMap';
 import { Search, X, PackageCheck, MapPin, CheckCircle2, Clock, ShieldCheck, AlertCircle, Lock } from 'lucide-react';
 
@@ -78,7 +78,10 @@ export const PublicTrackingModal: React.FC<PublicTrackingModalProps> = ({
           courier_location_updated_at: data.courier_location_updated_at,
           estimated_distance_km: data.estimated_distance_km,
           estimated_duration_min: data.estimated_duration_min,
-          parcel_description: '',
+          parcel_description: data.parcel_description || '',
+          service_type: data.service_type,
+          passenger_count: data.passenger_count,
+          ride_vehicle_preference: data.ride_vehicle_preference,
           delivery_fee_fcfa: 0,
           status: data.status,
           status_history: data.status_history || [],
@@ -106,6 +109,7 @@ export const PublicTrackingModal: React.FC<PublicTrackingModalProps> = ({
   const effectiveHeading = liveCourierLoc?.heading ?? searchedOrder?.courier_heading;
   const effectiveSpeedKmh = liveCourierLoc?.speed_kmh ?? searchedOrder?.courier_speed_kmh;
   const effectiveUpdatedAt = liveCourierLoc?.recorded_at ?? searchedOrder?.courier_location_updated_at;
+  const orderInfo = searchedOrder ? parseOrderServiceInfo(searchedOrder) : null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-xs overflow-y-auto">
@@ -114,7 +118,9 @@ export const PublicTrackingModal: React.FC<PublicTrackingModalProps> = ({
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800 bg-slate-950/60">
           <div className="flex items-center gap-2">
             <PackageCheck className="w-5 h-5 text-orange-500" />
-            <span className="text-sm font-semibold text-slate-200">Suivi Public de Colis en Direct</span>
+            <span className="text-sm font-semibold text-slate-200">
+              {orderInfo?.isTaxi ? 'Suivi Course Taxi en Direct' : 'Suivi Public de Colis en Direct'}
+            </span>
           </div>
           <button
             onClick={onClose}
@@ -158,13 +164,20 @@ export const PublicTrackingModal: React.FC<PublicTrackingModalProps> = ({
               <div className="flex items-start justify-between border-b border-slate-800 pb-4">
                 <div>
                   <span className="text-[11px] uppercase tracking-wider text-slate-400 font-medium">
-                    Numéro de Commande
+                    {orderInfo?.isTaxi ? 'Course Taxi' : 'Numéro de Commande'}
                   </span>
-                  <h3 className="text-lg font-mono font-bold text-orange-400">
-                    {searchedOrder.tracking_number}
-                  </h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-lg font-mono font-bold text-orange-400">
+                      {searchedOrder.tracking_number}
+                    </h3>
+                    {orderInfo?.isTaxi && (
+                      <span className="px-2 py-0.5 rounded-md bg-orange-500/15 border border-orange-500/30 text-orange-300 text-[11px] font-semibold">
+                        Taxi · {orderInfo.passengerCount} pass. · {orderInfo.vehicleLabel}
+                      </span>
+                    )}
+                  </div>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Expédié le {new Date(searchedOrder.created_at).toLocaleDateString('fr-FR')}
+                    Créée le {new Date(searchedOrder.created_at).toLocaleDateString('fr-FR')}
                   </p>
                 </div>
                 <div className="text-right">
@@ -180,7 +193,7 @@ export const PublicTrackingModal: React.FC<PublicTrackingModalProps> = ({
                         ORDER_STATUS_COLORS[searchedOrder.status]?.dot || 'bg-slate-400'
                       }`}
                     />
-                    {ORDER_STATUS_LABELS[searchedOrder.status]}
+                    {getOrderStatusLabel(searchedOrder.status, orderInfo?.serviceType)}
                   </span>
                 </div>
               </div>
@@ -188,7 +201,7 @@ export const PublicTrackingModal: React.FC<PublicTrackingModalProps> = ({
               {/* Progress Stepper */}
               <div className="py-2">
                 <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider block mb-3">
-                  Progression de l'acheminement
+                  {orderInfo?.isTaxi ? 'Progression de la course Taxi' : "Progression de l'acheminement"}
                 </span>
                 <div className="grid grid-cols-6 gap-1 relative">
                   {ORDER_STATUS_STEPS.map((step, idx) => {
@@ -210,7 +223,7 @@ export const PublicTrackingModal: React.FC<PublicTrackingModalProps> = ({
                           {isPassed ? <CheckCircle2 className="w-4 h-4" /> : idx + 1}
                         </div>
                         <span className="text-[9px] mt-1.5 text-slate-400 font-medium leading-tight line-clamp-2">
-                          {ORDER_STATUS_LABELS[step]}
+                          {getOrderStatusLabel(step, orderInfo?.serviceType)}
                         </span>
                       </div>
                     );
@@ -222,7 +235,8 @@ export const PublicTrackingModal: React.FC<PublicTrackingModalProps> = ({
               <div className="grid grid-cols-2 gap-3 text-xs pt-2">
                 <div className="p-3 bg-slate-900 rounded-lg border border-slate-800">
                   <span className="text-slate-400 flex items-center gap-1 font-medium mb-1">
-                    <MapPin className="w-3.5 h-3.5 text-orange-400" /> Ramassage
+                    <MapPin className="w-3.5 h-3.5 text-orange-400" />{' '}
+                    {orderInfo?.isTaxi ? 'Prise en charge' : 'Ramassage'}
                   </span>
                   <p className="font-semibold text-slate-200">{searchedOrder.pickup_commune}</p>
                   <p className="text-slate-400">{searchedOrder.pickup_quartier}</p>
@@ -276,7 +290,7 @@ export const PublicTrackingModal: React.FC<PublicTrackingModalProps> = ({
                       <Clock className="w-3.5 h-3.5 text-orange-400 shrink-0 mt-0.5" />
                       <div>
                         <span className="font-medium text-slate-200">
-                          {ORDER_STATUS_LABELS[hist.status] || hist.status}
+                          {getOrderStatusLabel(hist.status, orderInfo?.serviceType)}
                         </span>
                         <span className="text-slate-500 text-[10px] ml-2">
                           {new Date(hist.changed_at).toLocaleString('fr-FR')}

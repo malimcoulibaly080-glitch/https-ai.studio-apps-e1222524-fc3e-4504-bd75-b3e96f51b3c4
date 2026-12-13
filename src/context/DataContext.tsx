@@ -5,6 +5,8 @@ import {
   SavedAddress,
   Order,
   OrderStatus,
+  OrderServiceType,
+  TaxiVehiclePreference,
   PaymentRecord,
   ExpenseRecord,
   AppNotification,
@@ -16,7 +18,11 @@ import {
   CourierLiveLocation,
 } from '../types';
 import { calculateFinancialSummary } from '../lib/accounting';
-import { generateTrackingNumber, isValidStatusTransition } from '../lib/tracking';
+import {
+  generateTrackingNumber,
+  isValidStatusTransition,
+  parseOrderServiceInfo,
+} from '../lib/tracking';
 import { estimateBamakoDistanceAndDuration } from '../lib/zones';
 import { getSupabase, isServiceRoleKey, generateUuid } from '../lib/supabase';
 import { apiFetch } from '../lib/apiClient';
@@ -138,6 +144,9 @@ interface DataContextType {
     delivery_lng?: number;
     estimated_distance_km?: number;
     estimated_duration_min?: number;
+    service_type?: OrderServiceType;
+    passenger_count?: number;
+    ride_vehicle_preference?: TaxiVehiclePreference;
     parcel_description: string;
     parcel_weight_kg?: number;
     parcel_value_fcfa?: number;
@@ -328,10 +337,20 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (data?.source === 'supabase') {
         const nextCouriers = Array.isArray(data.couriers) ? (data.couriers as CourierProfile[]) : [];
         const nextOrders = Array.isArray(data.orders)
-          ? (data.orders as any[]).map((o) => ({
-              ...o,
-              status_history: Array.isArray(o.status_history) ? o.status_history : [],
-            }))
+          ? (data.orders as any[]).map((o) => {
+              const serviceInfo = parseOrderServiceInfo(o);
+              return {
+                ...o,
+                service_type: serviceInfo.serviceType,
+                ...(serviceInfo.isTaxi
+                  ? {
+                      passenger_count: serviceInfo.passengerCount,
+                      ride_vehicle_preference: serviceInfo.vehiclePreference,
+                    }
+                  : {}),
+                status_history: Array.isArray(o.status_history) ? o.status_history : [],
+              };
+            })
           : [];
         setClients(Array.isArray(data.clients) ? (data.clients as ClientProfile[]) : []);
         setProfiles(Array.isArray(data.profiles) ? (data.profiles as UserProfile[]) : []);
@@ -960,6 +979,9 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     delivery_lng?: number;
     estimated_distance_km?: number;
     estimated_duration_min?: number;
+    service_type?: OrderServiceType;
+    passenger_count?: number;
+    ride_vehicle_preference?: TaxiVehiclePreference;
     parcel_description: string;
     parcel_weight_kg?: number;
     parcel_value_fcfa?: number;
@@ -996,8 +1018,16 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       throw new Error(apiData.error || 'Échec de création de la commande.');
     }
 
+    const serviceInfo = parseOrderServiceInfo(apiData.order);
     const newOrder: Order = {
       ...apiData.order,
+      service_type: serviceInfo.serviceType,
+      ...(serviceInfo.isTaxi
+        ? {
+            passenger_count: serviceInfo.passengerCount,
+            ride_vehicle_preference: serviceInfo.vehiclePreference,
+          }
+        : {}),
       status_history: Array.isArray(apiData.order.status_history) ? apiData.order.status_history : [],
     };
 
@@ -1014,13 +1044,13 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       status: 'en_attente',
       webhook_verified: false,
       created_at: now,
-      notes: `Facturation livraison ${newOrder.tracking_number} (${newOrder.delivery_fee_fcfa} FCFA)`,
+      notes: `${serviceInfo.isTaxi ? 'Facturation Taxi' : 'Facturation livraison'} ${newOrder.tracking_number} (${newOrder.delivery_fee_fcfa} FCFA)`,
     };
     setPayments((prev) => [newPayment, ...prev]);
 
     addNotification({
       type: 'nouvelle_commande',
-      title: `Nouvelle commande ${newOrder.tracking_number}`,
+      title: `${serviceInfo.isTaxi ? 'Nouvelle course Taxi' : 'Nouvelle commande'} ${newOrder.tracking_number}`,
       message: `${newOrder.pickup_quartier} → ${newOrder.delivery_quartier} (${newOrder.delivery_fee_fcfa} FCFA, ~${dist.distanceKm} km)`,
       order_id: newOrder.id,
       user_id: newOrder.user_id,

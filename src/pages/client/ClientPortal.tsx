@@ -7,8 +7,14 @@ import {
   BAMAKO_COMMUNES,
   estimateBamakoDeliveryFee,
   estimateBamakoDistanceAndDuration,
+  estimateBamakoTaxiFee,
+  TAXI_VEHICLE_LABELS,
 } from '../../lib/zones';
-import { ORDER_STATUS_LABELS, ORDER_STATUS_COLORS } from '../../lib/tracking';
+import {
+  ORDER_STATUS_COLORS,
+  getOrderStatusLabel,
+  parseOrderServiceInfo,
+} from '../../lib/tracking';
 import { canAccessSpace } from '../../lib/security';
 import { getCoordinatesForZone, isValidCoordinatePair } from '../../lib/geolocation';
 import { apiFetch } from '../../lib/apiClient';
@@ -42,8 +48,11 @@ import {
   Box,
   Truck,
   Wallet,
+  Car,
+  Bike,
+  Users,
 } from 'lucide-react';
-import { Order } from '../../types';
+import { Order, OrderServiceType, TaxiVehiclePreference } from '../../types';
 
 const QUICK_PARCEL_SERVICES: {
   id: string;
@@ -87,6 +96,48 @@ const QUICK_PARCEL_SERVICES: {
   },
 ];
 
+const QUICK_TAXI_SERVICES: {
+  id: string;
+  label: string;
+  sublabel: string;
+  vehicle: TaxiVehiclePreference;
+  passengers: number;
+  defaultDesc: string;
+}[] = [
+  {
+    id: 'moto_taxi',
+    label: 'Moto-Taxi Express',
+    sublabel: '1 passager · Rapide',
+    vehicle: 'moto',
+    passengers: 1,
+    defaultDesc: 'Course Moto-Taxi Express',
+  },
+  {
+    id: 'taxi_voiture',
+    label: 'Taxi Ville Voiture',
+    sublabel: '1–4 pass. · Confort',
+    vehicle: 'voiture',
+    passengers: 1,
+    defaultDesc: 'Course Taxi Ville',
+  },
+  {
+    id: 'tricycle_taxi',
+    label: 'Tricycle Confort',
+    sublabel: '1–3 pass. · Quartiers',
+    vehicle: 'tricycle',
+    passengers: 2,
+    defaultDesc: 'Transport Tricycle',
+  },
+  {
+    id: 'taxi_groupe',
+    label: 'Taxi Groupe / Bagages',
+    sublabel: '3–4 pass. · Coffre',
+    vehicle: 'voiture',
+    passengers: 3,
+    defaultDesc: 'Course Taxi groupe avec bagages',
+  },
+];
+
 export const ClientPortal: React.FC = () => {
   const { currentUser, userClientProfile, updateCurrentUser, getAuthToken } = useAuth();
   const { reportQuotaExceeded } = useMaps();
@@ -102,6 +153,12 @@ export const ClientPortal: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'create' | 'orders' | 'addresses' | 'profile'>('create');
   const [selectedOrderForReceipt, setSelectedOrderForReceipt] = useState<Order | null>(null);
   const [expandedMapOrderId, setExpandedMapOrderId] = useState<string | null>(null);
+  const [ordersServiceFilter, setOrdersServiceFilter] = useState<'all' | OrderServiceType>('all');
+
+  // Service mode: Colis ('livraison') or Taxi / Transport Passager ('transport_taxi')
+  const [serviceType, setServiceType] = useState<OrderServiceType>('livraison');
+  const [taxiVehicle, setTaxiVehicle] = useState<TaxiVehiclePreference>('voiture');
+  const [passengerCount, setPassengerCount] = useState<number>(1);
 
   // Order creation form state
   const [pickupCommune, setPickupCommune] = useState('Commune IV');
@@ -174,7 +231,11 @@ export const ClientPortal: React.FC = () => {
       apiFetch('/api/maps/route-estimate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ origin, destination, travelMode: 'TWO_WHEELER' }),
+        body: JSON.stringify({
+          origin,
+          destination,
+          travelMode: serviceType === 'transport_taxi' && taxiVehicle === 'voiture' ? 'DRIVE' : 'TWO_WHEELER',
+        }),
       })
         .then((r) => {
           if (r.status === 429) reportQuotaExceeded();
@@ -194,14 +255,25 @@ export const ClientPortal: React.FC = () => {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [pickupCommune, pickupQuartier, pickupLat, pickupLng, deliveryCommune, deliveryQuartier, deliveryLat, deliveryLng, reportQuotaExceeded]);
+  }, [
+    pickupCommune,
+    pickupQuartier,
+    pickupLat,
+    pickupLng,
+    deliveryCommune,
+    deliveryQuartier,
+    deliveryLat,
+    deliveryLng,
+    serviceType,
+    taxiVehicle,
+    reportQuotaExceeded,
+  ]);
 
   // Live estimation: price (FCFA) + distance (km) & duration (min)
-  const estimatedPrice = estimateBamakoDeliveryFee(
-    pickupCommune as any,
-    deliveryCommune as any,
-    parcelWeight
-  );
+  const isTaxiMode = serviceType === 'transport_taxi';
+  const estimatedPrice = isTaxiMode
+    ? estimateBamakoTaxiFee(pickupCommune, deliveryCommune, passengerCount, taxiVehicle)
+    : estimateBamakoDeliveryFee(pickupCommune as any, deliveryCommune as any, parcelWeight);
   const baseRouteEstimate = estimateBamakoDistanceAndDuration(pickupCommune, deliveryCommune);
   const routeEstimate = liveRouteCalc
     ? { ...baseRouteEstimate, distanceKm: liveRouteCalc.distanceKm, durationMin: liveRouteCalc.durationMin }
@@ -305,13 +377,29 @@ export const ClientPortal: React.FC = () => {
     e.preventDefault();
     e.stopPropagation();
     setFormError(null);
-    if (!pickupName || !pickupPhone || !deliveryName || !deliveryPhone || !parcelDesc) {
+
+    if (isTaxiMode) {
+      if (!pickupName || !pickupPhone || !pickupQuartier || !deliveryQuartier) {
+        setFormError('Veuillez renseigner votre nom, téléphone, point de départ et destination.');
+        return;
+      }
+    } else if (!pickupName || !pickupPhone || !deliveryName || !deliveryPhone || !parcelDesc) {
       setFormError('Veuillez renseigner tous les champs obligatoires (*).');
       return;
     }
 
     setIsSubmitting(true);
     setOrderCreatedBanner(null);
+
+    const maxTaxiPassengers = taxiVehicle === 'moto' ? 1 : taxiVehicle === 'tricycle' ? 3 : 4;
+    const effectivePassengers = isTaxiMode ? Math.min(maxTaxiPassengers, Math.max(1, passengerCount)) : 1;
+    const effectiveDeliveryName = deliveryName.trim() || (isTaxiMode ? pickupName.trim() : '');
+    const effectiveDeliveryPhone = deliveryPhone.trim() || (isTaxiMode ? pickupPhone.trim() : '');
+    const effectiveDescription =
+      parcelDesc.trim() ||
+      (isTaxiMode
+        ? `Course ${TAXI_VEHICLE_LABELS[taxiVehicle]} · ${effectivePassengers} passager${effectivePassengers > 1 ? 's' : ''}`
+        : '');
 
     try {
       const created = await createOrder({
@@ -328,16 +416,23 @@ export const ClientPortal: React.FC = () => {
         delivery_commune: deliveryCommune,
         delivery_quartier: deliveryQuartier,
         delivery_address: deliveryAddress || 'Non spécifié',
-        delivery_contact_name: deliveryName,
-        delivery_contact_phone: deliveryPhone,
+        delivery_contact_name: effectiveDeliveryName,
+        delivery_contact_phone: effectiveDeliveryPhone,
         delivery_lat: deliveryLat,
         delivery_lng: deliveryLng,
         estimated_distance_km: routeEstimate.distanceKm,
         estimated_duration_min: routeEstimate.durationMin,
-        parcel_description: parcelDesc,
-        parcel_weight_kg: Number(parcelWeight),
+        service_type: serviceType,
+        ...(isTaxiMode
+          ? {
+              passenger_count: effectivePassengers,
+              ride_vehicle_preference: taxiVehicle,
+            }
+          : {}),
+        parcel_description: effectiveDescription,
+        parcel_weight_kg: isTaxiMode ? 1 : Number(parcelWeight),
         delivery_fee_fcfa: estimatedPrice,
-        cod_amount_fcfa: Number(codAmount),
+        cod_amount_fcfa: isTaxiMode ? 0 : Number(codAmount),
         payment_method: 'especes',
         payment_provider: 'cash',
       });
@@ -352,7 +447,7 @@ export const ClientPortal: React.FC = () => {
       setDeliveryLng(undefined);
       setActiveTab('orders');
     } catch (err: any) {
-      setFormError(`Erreur lors de la création de la commande : ${err.message}`);
+      setFormError(`Erreur lors de la création de la course : ${err.message}`);
     } finally {
       setIsSubmitting(false);
     }
@@ -390,10 +485,30 @@ export const ClientPortal: React.FC = () => {
   const firstName = currentUser?.full_name?.trim().split(/\s+/)[0] || 'Client';
 
   const handleSelectQuickService = (service: (typeof QUICK_PARCEL_SERVICES)[number]) => {
+    setServiceType('livraison');
     setParcelWeight(service.weightKg);
     if (!parcelDesc.trim() || QUICK_PARCEL_SERVICES.some((s) => s.defaultDesc === parcelDesc.trim())) {
       setParcelDesc(service.defaultDesc);
     }
+  };
+
+  const handleSelectQuickTaxiService = (taxiOpt: (typeof QUICK_TAXI_SERVICES)[number]) => {
+    setServiceType('transport_taxi');
+    setTaxiVehicle(taxiOpt.vehicle);
+    setPassengerCount(taxiOpt.passengers);
+    if (
+      !parcelDesc.trim() ||
+      QUICK_PARCEL_SERVICES.some((s) => s.defaultDesc === parcelDesc.trim()) ||
+      QUICK_TAXI_SERVICES.some((s) => s.defaultDesc === parcelDesc.trim())
+    ) {
+      setParcelDesc(taxiOpt.defaultDesc);
+    }
+  };
+
+  const handleSelectTaxiVehicle = (vehicle: TaxiVehiclePreference) => {
+    setTaxiVehicle(vehicle);
+    const maxPass = vehicle === 'moto' ? 1 : vehicle === 'tricycle' ? 3 : 4;
+    setPassengerCount((prev) => Math.min(maxPass, Math.max(1, prev)));
   };
 
   const handleSwapPickupAndDelivery = () => {
@@ -415,6 +530,13 @@ export const ClientPortal: React.FC = () => {
   };
 
   const handlePrefillFromOrder = (ord: Order) => {
+    const info = parseOrderServiceInfo(ord);
+    setServiceType(info.serviceType);
+    if (info.isTaxi) {
+      setTaxiVehicle(info.vehiclePreference);
+      setPassengerCount(info.passengerCount);
+    }
+
     setPickupCommune(ord.pickup_commune);
     setPickupQuartier(ord.pickup_quartier);
     setPickupAddress(ord.pickup_address === 'Non spécifié' ? '' : ord.pickup_address);
@@ -431,7 +553,7 @@ export const ClientPortal: React.FC = () => {
     setDeliveryLat(ord.delivery_lat);
     setDeliveryLng(ord.delivery_lng);
 
-    setParcelDesc(ord.parcel_description);
+    setParcelDesc(info.cleanDescription);
     if (ord.parcel_weight_kg) setParcelWeight(ord.parcel_weight_kg);
     setGpsStatusBanner(`Trajet prérempli depuis ${ord.tracking_number}.`);
   };
@@ -518,34 +640,41 @@ export const ClientPortal: React.FC = () => {
       </section>
 
       {/* Confirmation Banner */}
-      {orderCreatedBanner && (
-        <div className="p-4 rounded-2xl bg-zinc-950 border border-emerald-500/40 flex items-center justify-between gap-3 text-xs text-emerald-200 shadow-lg">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center shrink-0">
-              <CheckCircle2 className="w-5 h-5 text-emerald-400" />
+      {orderCreatedBanner && (() => {
+        const createdInfo = parseOrderServiceInfo(orderCreatedBanner);
+        return (
+          <div className="p-4 rounded-2xl bg-zinc-950 border border-emerald-500/40 flex items-center justify-between gap-3 text-xs text-emerald-200 shadow-lg">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center shrink-0">
+                <CheckCircle2 className="w-5 h-5 text-emerald-400" />
+              </div>
+              <div>
+                <p className="font-bold text-white text-sm">
+                  {createdInfo.isTaxi
+                    ? `Course Taxi ${orderCreatedBanner.tracking_number} confirmée`
+                    : `Commande ${orderCreatedBanner.tracking_number} confirmée`}
+                </p>
+                <p className="text-zinc-300 mt-0.5">
+                  {createdInfo.isTaxi
+                    ? 'Votre code OTP de fin de course est : '
+                    : 'Votre code OTP de remise colis est : '}
+                  <strong className="font-mono text-[#FF4D00] bg-white px-2 py-0.5 rounded-md text-sm tracking-wider">
+                    {orderCreatedBanner.otp_code || orderCreatedBanner.confirmation_code}
+                  </strong>
+                </p>
+              </div>
             </div>
-            <div>
-              <p className="font-bold text-white text-sm">
-                Commande {orderCreatedBanner.tracking_number} confirmée
-              </p>
-              <p className="text-zinc-300 mt-0.5">
-                Votre code OTP de remise colis est :{' '}
-                <strong className="font-mono text-[#FF4D00] bg-white px-2 py-0.5 rounded-md text-sm tracking-wider">
-                  {orderCreatedBanner.otp_code || orderCreatedBanner.confirmation_code}
-                </strong>
-              </p>
-            </div>
+            <button
+              type="button"
+              onClick={() => setOrderCreatedBanner(null)}
+              aria-label="Fermer la confirmation"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center text-zinc-400 hover:text-white font-bold rounded-xl hover:bg-zinc-900 transition"
+            >
+              ×
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => setOrderCreatedBanner(null)}
-            aria-label="Fermer la confirmation"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center text-zinc-400 hover:text-white font-bold rounded-xl hover:bg-zinc-900 transition"
-          >
-            ×
-          </button>
-        </div>
-      )}
+        );
+      })()}
 
       {/* TAB 1: ÉCRAN PRINCIPAL CLIENT — ACCUEIL, SERVICES RAPIDES, SUIVI ACTIF & COMMANDE */}
       <AnimatePresence mode="wait">
@@ -566,93 +695,179 @@ export const ClientPortal: React.FC = () => {
                   activeInProgressOrder ? 'lg:col-span-7' : 'lg:col-span-12'
                 } rounded-3xl bg-zinc-950 border border-zinc-800/90 p-4 sm:p-5 flex flex-col justify-between gap-4`}
               >
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div>
                     <span className="text-[11px] font-bold uppercase tracking-widest text-[#FF4D00]">
-                      Expédition Express · Bamako
+                      {isTaxiMode ? 'Taxi & Transport Passagers · Bamako' : 'Expédition Express · Bamako'}
                     </span>
                     <h2 className="text-base sm:text-lg font-extrabold text-white tracking-tight mt-0.5">
-                      Choisissez un format ou personnalisez votre course
+                      {isTaxiMode
+                        ? 'Commandez une course passager en un clic'
+                        : 'Choisissez un format ou personnalisez votre course'}
                     </h2>
                   </div>
-                  <span className="text-[11px] font-mono text-zinc-400">
-                    6 Communes · Traversée Fleuve &amp; Périphérie
-                  </span>
+
+                  {/* Segmented Service Mode Toggle: Colis vs Taxi */}
+                  <div
+                    role="group"
+                    aria-label="Type de service"
+                    className="grid grid-cols-2 sm:inline-flex items-center gap-1 bg-zinc-900 p-1 rounded-2xl border border-zinc-800 shrink-0"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setServiceType('livraison')}
+                      className={`min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition whitespace-nowrap ${
+                        !isTaxiMode
+                          ? 'bg-[#FF4D00] text-white shadow-md shadow-orange-950/40'
+                          : 'text-zinc-300 hover:text-white hover:bg-zinc-800/70'
+                      }`}
+                    >
+                      <Package className="w-4 h-4 shrink-0" />
+                      <span>Livraison Colis</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setServiceType('transport_taxi')}
+                      className={`min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition whitespace-nowrap ${
+                        isTaxiMode
+                          ? 'bg-[#FF4D00] text-white shadow-md shadow-orange-950/40'
+                          : 'text-zinc-300 hover:text-white hover:bg-zinc-800/70'
+                      }`}
+                    >
+                      <Car className="w-4 h-4 shrink-0" />
+                      <span>Taxi / Passager</span>
+                    </button>
+                  </div>
                 </div>
 
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                  {QUICK_PARCEL_SERVICES.map((service) => {
-                    const isSelected = Number(parcelWeight) === service.weightKg;
-                    return (
-                      <button
-                        key={service.id}
-                        type="button"
-                        onClick={() => handleSelectQuickService(service)}
-                        className={`min-h-[68px] text-left p-3 rounded-2xl border transition-all active:scale-[0.98] flex flex-col justify-between gap-1.5 ${
-                          isSelected
-                            ? 'bg-white text-zinc-950 border-[#FF4D00] ring-2 ring-[#FF4D00]/30 shadow-lg'
-                            : 'bg-zinc-900/90 text-white border-zinc-800 hover:border-zinc-600'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between">
-                          <span
-                            className={`w-7 h-7 rounded-xl flex items-center justify-center ${
-                              isSelected
-                                ? 'bg-[#FF4D00] text-white'
-                                : 'bg-zinc-800 text-[#FF4D00]'
-                            }`}
-                          >
-                            {service.icon === 'doc' ? (
-                              <FileText className="w-4 h-4" />
-                            ) : service.icon === 'shop' ? (
-                              <ShoppingBag className="w-4 h-4" />
-                            ) : service.icon === 'truck' ? (
-                              <Truck className="w-4 h-4" />
-                            ) : (
-                              <Box className="w-4 h-4" />
-                            )}
-                          </span>
-                          <span
-                            className={`text-[10px] font-mono font-bold tabular-nums ${
-                              isSelected ? 'text-[#FF4D00]' : 'text-zinc-400'
-                            }`}
-                          >
-                            {service.weightKg} kg
-                          </span>
-                        </div>
-                        <div>
-                          <div className="text-xs font-extrabold leading-tight">{service.label}</div>
-                          <div
-                            className={`text-[10px] mt-0.5 ${
-                              isSelected ? 'text-zinc-600' : 'text-zinc-400'
-                            }`}
-                          >
-                            {service.sublabel}
+                {!isTaxiMode ? (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                    {QUICK_PARCEL_SERVICES.map((service) => {
+                      const isSelected = Number(parcelWeight) === service.weightKg;
+                      return (
+                        <button
+                          key={service.id}
+                          type="button"
+                          onClick={() => handleSelectQuickService(service)}
+                          className={`min-h-[68px] text-left p-3 rounded-2xl border transition-all active:scale-[0.98] flex flex-col justify-between gap-1.5 ${
+                            isSelected
+                              ? 'bg-white text-zinc-950 border-[#FF4D00] ring-2 ring-[#FF4D00]/30 shadow-lg'
+                              : 'bg-zinc-900/90 text-white border-zinc-800 hover:border-zinc-600'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between">
+                            <span
+                              className={`w-7 h-7 rounded-xl flex items-center justify-center ${
+                                isSelected
+                                  ? 'bg-[#FF4D00] text-white'
+                                  : 'bg-zinc-800 text-[#FF4D00]'
+                              }`}
+                            >
+                              {service.icon === 'doc' ? (
+                                <FileText className="w-4 h-4" />
+                              ) : service.icon === 'shop' ? (
+                                <ShoppingBag className="w-4 h-4" />
+                              ) : service.icon === 'truck' ? (
+                                <Truck className="w-4 h-4" />
+                              ) : (
+                                <Box className="w-4 h-4" />
+                              )}
+                            </span>
+                            <span
+                              className={`text-[10px] font-mono font-bold tabular-nums ${
+                                isSelected ? 'text-[#FF4D00]' : 'text-zinc-400'
+                              }`}
+                            >
+                              {service.weightKg} kg
+                            </span>
                           </div>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
+                          <div>
+                            <div className="text-xs font-extrabold leading-tight">{service.label}</div>
+                            <div
+                              className={`text-[10px] mt-0.5 ${
+                                isSelected ? 'text-zinc-600' : 'text-zinc-400'
+                              }`}
+                            >
+                              {service.sublabel}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                    {QUICK_TAXI_SERVICES.map((taxiOpt) => {
+                      const isSelected =
+                        taxiVehicle === taxiOpt.vehicle && passengerCount === taxiOpt.passengers;
+                      return (
+                        <button
+                          key={taxiOpt.id}
+                          type="button"
+                          onClick={() => handleSelectQuickTaxiService(taxiOpt)}
+                          className={`min-h-[68px] text-left p-3 rounded-2xl border transition-all active:scale-[0.98] flex flex-col justify-between gap-1.5 ${
+                            isSelected
+                              ? 'bg-white text-zinc-950 border-[#FF4D00] ring-2 ring-[#FF4D00]/30 shadow-lg'
+                              : 'bg-zinc-900/90 text-white border-zinc-800 hover:border-zinc-600'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between">
+                            <span
+                              className={`w-7 h-7 rounded-xl flex items-center justify-center ${
+                                isSelected
+                                  ? 'bg-[#FF4D00] text-white'
+                                  : 'bg-zinc-800 text-[#FF4D00]'
+                              }`}
+                            >
+                              {taxiOpt.vehicle === 'moto' ? (
+                                <Bike className="w-4 h-4" />
+                              ) : (
+                                <Car className="w-4 h-4" />
+                              )}
+                            </span>
+                            <span
+                              className={`text-[10px] font-mono font-bold tabular-nums ${
+                                isSelected ? 'text-[#FF4D00]' : 'text-zinc-400'
+                              }`}
+                            >
+                              {taxiOpt.passengers} pass.
+                            </span>
+                          </div>
+                          <div>
+                            <div className="text-xs font-extrabold leading-tight">{taxiOpt.label}</div>
+                            <div
+                              className={`text-[10px] mt-0.5 ${
+                                isSelected ? 'text-zinc-600' : 'text-zinc-400'
+                              }`}
+                            >
+                              {taxiOpt.sublabel}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               {/* Active Order Live Spotlight (only rendered when client has a real active order) */}
-              {activeInProgressOrder && (
-                <div className="lg:col-span-5 rounded-3xl bg-white text-zinc-950 border border-zinc-200 p-4 sm:p-5 flex flex-col justify-between gap-3 shadow-xl">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#FF4D00]">
-                        <span className="w-2 h-2 rounded-full bg-[#FF4D00] animate-pulse" />
-                        Livraison en cours
-                      </span>
-                      <div className="font-mono font-extrabold text-base text-zinc-950 mt-0.5">
-                        {activeInProgressOrder.tracking_number}
+              {activeInProgressOrder && (() => {
+                const activeInfo = parseOrderServiceInfo(activeInProgressOrder);
+                return (
+                  <div className="lg:col-span-5 rounded-3xl bg-white text-zinc-950 border border-zinc-200 p-4 sm:p-5 flex flex-col justify-between gap-3 shadow-xl">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#FF4D00]">
+                          {activeInfo.isTaxi ? 'Course Taxi en cours' : 'Livraison en cours'}
+                        </span>
+                        <div className="font-mono font-extrabold text-base text-zinc-950 mt-0.5">
+                          {activeInProgressOrder.tracking_number}
+                        </div>
                       </div>
+                      <span className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-zinc-950 text-white">
+                        {getOrderStatusLabel(activeInProgressOrder.status, activeInfo.serviceType)}
+                      </span>
                     </div>
-                    <span className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-zinc-950 text-white">
-                      {ORDER_STATUS_LABELS[activeInProgressOrder.status]}
-                    </span>
-                  </div>
 
                   <div className="rounded-2xl bg-zinc-100 border border-zinc-200 p-3 flex items-center justify-between gap-3 text-xs">
                     <div className="min-w-0">
@@ -693,7 +908,8 @@ export const ClientPortal: React.FC = () => {
                     </button>
                   </div>
                 </div>
-              )}
+                );
+              })()}
             </div>
 
             {/* 2. Grand Espace Visuel de Commande : Formulaire Blanc Haute Lisibilité + Cockpit Noir Trajet/Tarif */}
@@ -703,11 +919,17 @@ export const ClientPortal: React.FC = () => {
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 pb-4">
                   <div>
                     <h2 className="text-lg sm:text-xl font-extrabold tracking-tight text-zinc-950 flex items-center gap-2">
-                      <PackagePlus className="w-5 h-5 text-[#FF4D00]" />
-                      Nouvelle Expédition à Bamako
+                      {isTaxiMode ? (
+                        <Car className="w-5 h-5 text-[#FF4D00]" />
+                      ) : (
+                        <PackagePlus className="w-5 h-5 text-[#FF4D00]" />
+                      )}
+                      {isTaxiMode ? 'Réserver un Taxi / Transport à Bamako' : 'Nouvelle Expédition à Bamako'}
                     </h2>
                     <p className="text-xs text-zinc-500 mt-0.5">
-                      Précisez le point de retrait, la destination et le colis pour commander immédiatement.
+                      {isTaxiMode
+                        ? 'Indiquez votre point de prise en charge, votre destination et le nombre de passagers.'
+                        : 'Précisez le point de retrait, la destination et le colis pour commander immédiatement.'}
                     </p>
                   </div>
                   <button
@@ -759,7 +981,7 @@ export const ClientPortal: React.FC = () => {
                         1
                       </span>
                       <h3 className="text-xs font-extrabold uppercase tracking-wider text-zinc-900">
-                        Point de Ramassage (Expéditeur)
+                        {isTaxiMode ? 'Point de Prise en Charge (Passager)' : 'Point de Ramassage (Expéditeur)'}
                       </h3>
                       {isValidCoordinatePair(pickupLat, pickupLng) && (
                         <span className="text-[11px] font-mono font-semibold text-emerald-700">
@@ -830,20 +1052,20 @@ export const ClientPortal: React.FC = () => {
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                     <div>
                       <label className="text-xs font-bold text-zinc-700 block mb-1.5">
-                        Nom / Enseigne Expéditeur *
+                        {isTaxiMode ? 'Nom du Passager principal *' : 'Nom / Enseigne Expéditeur *'}
                       </label>
                       <input
                         type="text"
                         required
                         value={pickupName}
                         onChange={(e) => setPickupName(e.target.value)}
-                        placeholder="Ex: Boutique Kadi / M. Traoré"
+                        placeholder={isTaxiMode ? 'Ex: Moussa Diarra' : 'Ex: Boutique Kadi / M. Traoré'}
                         className="w-full min-h-[44px] px-3.5 py-2.5 bg-zinc-50 border border-zinc-300 rounded-xl text-zinc-950 placeholder:text-zinc-400 text-sm focus:bg-white focus:border-[#FF4D00] focus:ring-2 focus:ring-[#FF4D00]/15 outline-hidden transition"
                       />
                     </div>
                     <div>
                       <label className="text-xs font-bold text-zinc-700 block mb-1.5">
-                        Téléphone Expéditeur *
+                        {isTaxiMode ? 'Téléphone Passager *' : 'Téléphone Expéditeur *'}
                       </label>
                       <input
                         type="tel"
@@ -907,7 +1129,7 @@ export const ClientPortal: React.FC = () => {
                         2
                       </span>
                       <h3 className="text-xs font-extrabold uppercase tracking-wider text-zinc-900">
-                        Point de Livraison (Destinataire)
+                        {isTaxiMode ? 'Destination (Arrivée Passager)' : 'Point de Livraison (Destinataire)'}
                       </h3>
                       {isValidCoordinatePair(deliveryLat, deliveryLng) && (
                         <span className="text-[11px] font-mono font-semibold text-emerald-700">
@@ -948,27 +1170,31 @@ export const ClientPortal: React.FC = () => {
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                     <div>
                       <label className="text-xs font-bold text-zinc-700 block mb-1.5">
-                        Nom du Destinataire *
+                        {isTaxiMode
+                          ? 'Contact à l’arrivée (optionnel si même passager)'
+                          : 'Nom du Destinataire *'}
                       </label>
                       <input
                         type="text"
-                        required
+                        required={!isTaxiMode}
                         value={deliveryName}
                         onChange={(e) => setDeliveryName(e.target.value)}
-                        placeholder="Ex: Fatoumata Coulibaly"
+                        placeholder={isTaxiMode ? 'Même passager si laissé vide' : 'Ex: Fatoumata Coulibaly'}
                         className="w-full min-h-[44px] px-3.5 py-2.5 bg-zinc-50 border border-zinc-300 rounded-xl text-zinc-950 placeholder:text-zinc-400 text-sm focus:bg-white focus:border-[#FF4D00] focus:ring-2 focus:ring-[#FF4D00]/15 outline-hidden transition"
                       />
                     </div>
                     <div>
                       <label className="text-xs font-bold text-zinc-700 block mb-1.5">
-                        Téléphone du Destinataire *
+                        {isTaxiMode
+                          ? 'Téléphone à l’arrivée (optionnel)'
+                          : 'Téléphone du Destinataire *'}
                       </label>
                       <input
                         type="tel"
-                        required
+                        required={!isTaxiMode}
                         value={deliveryPhone}
                         onChange={(e) => setDeliveryPhone(e.target.value)}
-                        placeholder="+223 70 12 34 56"
+                        placeholder={isTaxiMode ? 'Même numéro si vide' : '+223 70 12 34 56'}
                         className="w-full min-h-[44px] px-3.5 py-2.5 bg-zinc-50 border border-zinc-300 rounded-xl text-zinc-950 placeholder:text-zinc-400 text-sm focus:bg-white focus:border-[#FF4D00] focus:ring-2 focus:ring-[#FF4D00]/15 outline-hidden font-mono transition"
                       />
                     </div>
@@ -1019,72 +1245,164 @@ export const ClientPortal: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Section 3: Détails Colis & Règlement */}
+                {/* Section 3: Détails Colis OU Véhicule & Passagers Taxi */}
                 <div className="space-y-3.5 pt-5 border-t border-zinc-200">
                   <div className="flex items-center gap-2">
                     <span className="w-6 h-6 rounded-lg bg-zinc-200 text-zinc-950 text-xs font-black flex items-center justify-center">
                       3
                     </span>
                     <h3 className="text-xs font-extrabold uppercase tracking-wider text-zinc-900">
-                      Détails du Colis &amp; Paiement
+                      {isTaxiMode ? 'Véhicule, Passagers & Paiement' : 'Détails du Colis & Paiement'}
                     </h3>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-                    <div className="sm:col-span-2">
-                      <label className="text-xs font-bold text-zinc-700 block mb-1.5">
-                        Description du colis *
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        value={parcelDesc}
-                        onChange={(e) => setParcelDesc(e.target.value)}
-                        placeholder="Ex: Robe sous pli scellé, Médicaments, Pièces..."
-                        className="w-full min-h-[44px] px-3.5 py-2.5 bg-zinc-50 border border-zinc-300 rounded-xl text-zinc-950 placeholder:text-zinc-400 text-sm focus:bg-white focus:border-[#FF4D00] focus:ring-2 focus:ring-[#FF4D00]/15 outline-hidden transition"
-                      />
-                    </div>
-                    <div>
-                      <label className="text-xs font-bold text-zinc-700 block mb-1.5">
-                        Poids approx. (kg)
-                      </label>
-                      <input
-                        type="number"
-                        min="0.5"
-                        step="0.5"
-                        value={parcelWeight}
-                        onChange={(e) => setParcelWeight(Number(e.target.value))}
-                        className="w-full min-h-[44px] px-3.5 py-2.5 bg-zinc-50 border border-zinc-300 rounded-xl text-zinc-950 text-sm focus:bg-white focus:border-[#FF4D00] outline-hidden font-mono tabular-nums transition"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                    <div>
-                      <label className="text-xs font-bold text-zinc-700 block mb-1.5">
-                        Montant à encaisser (COD vendeur)
-                      </label>
-                      <input
-                        type="number"
-                        min="0"
-                        step="500"
-                        value={codAmount}
-                        onChange={(e) => setCodAmount(Number(e.target.value))}
-                        placeholder="0 si aucun encaissement"
-                        className="w-full min-h-[44px] px-3.5 py-2.5 bg-zinc-50 border border-zinc-300 rounded-xl text-zinc-950 text-sm focus:bg-white focus:border-[#FF4D00] outline-hidden font-mono tabular-nums transition"
-                      />
-                    </div>
-
-                    <div>
-                      <span className="text-xs font-bold text-zinc-700 block mb-1.5">
-                        Mode de paiement de la course
-                      </span>
-                      <div className="w-full min-h-[44px] px-3.5 py-2.5 bg-zinc-100 border border-zinc-300 rounded-xl text-zinc-950 text-sm font-semibold flex items-center gap-2">
-                        <Wallet className="w-4 h-4 text-[#FF4D00] shrink-0" />
-                        <span>Espèces à la livraison (Livreur)</span>
+                  {isTaxiMode ? (
+                    <>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        {(['moto', 'tricycle', 'voiture'] as TaxiVehiclePreference[]).map((veh) => {
+                          const selected = taxiVehicle === veh;
+                          const capText = veh === 'moto' ? '1 place max' : veh === 'tricycle' ? '1–3 places' : '1–4 places';
+                          return (
+                            <button
+                              key={veh}
+                              type="button"
+                              onClick={() => handleSelectTaxiVehicle(veh)}
+                              className={`min-h-[54px] px-3.5 py-2.5 rounded-xl border text-left transition flex items-center justify-between gap-2 ${
+                                selected
+                                  ? 'bg-zinc-950 text-white border-[#FF4D00] ring-2 ring-[#FF4D00]/20'
+                                  : 'bg-zinc-50 text-zinc-900 border-zinc-300 hover:border-zinc-400'
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <div className="text-xs font-extrabold truncate">{TAXI_VEHICLE_LABELS[veh]}</div>
+                                <div className={`text-[10px] ${selected ? 'text-zinc-300' : 'text-zinc-500'}`}>
+                                  {capText}
+                                </div>
+                              </div>
+                              {veh === 'moto' ? (
+                                <Bike className={`w-4 h-4 shrink-0 ${selected ? 'text-[#FF4D00]' : 'text-zinc-500'}`} />
+                              ) : (
+                                <Car className={`w-4 h-4 shrink-0 ${selected ? 'text-[#FF4D00]' : 'text-zinc-500'}`} />
+                              )}
+                            </button>
+                          );
+                        })}
                       </div>
-                    </div>
-                  </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                        <div>
+                          <label className="text-xs font-bold text-zinc-700 block mb-1.5">
+                            Nombre de passagers
+                          </label>
+                          <div className="grid grid-cols-4 gap-1.5">
+                            {[1, 2, 3, 4].map((cnt) => {
+                              const maxAllowed = taxiVehicle === 'moto' ? 1 : taxiVehicle === 'tricycle' ? 3 : 4;
+                              const disabled = cnt > maxAllowed;
+                              const active = passengerCount === cnt;
+                              return (
+                                <button
+                                  key={cnt}
+                                  type="button"
+                                  disabled={disabled}
+                                  onClick={() => setPassengerCount(cnt)}
+                                  className={`min-h-[44px] rounded-xl border font-mono text-sm font-black transition tabular-nums ${
+                                    active
+                                      ? 'bg-[#FF4D00] text-white border-[#FF4D00]'
+                                      : disabled
+                                      ? 'bg-zinc-100 text-zinc-300 border-zinc-200 cursor-not-allowed'
+                                      : 'bg-zinc-50 text-zinc-900 border-zinc-300 hover:border-[#FF4D00]'
+                                  }`}
+                                >
+                                  {cnt}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="sm:col-span-2">
+                          <label className="text-xs font-bold text-zinc-700 block mb-1.5">
+                            Note pour le chauffeur (optionnel)
+                          </label>
+                          <input
+                            type="text"
+                            value={parcelDesc}
+                            onChange={(e) => setParcelDesc(e.target.value)}
+                            placeholder="Ex: Devant la pharmacie, 1 petite valise..."
+                            className="w-full min-h-[44px] px-3.5 py-2.5 bg-zinc-50 border border-zinc-300 rounded-xl text-zinc-950 placeholder:text-zinc-400 text-sm focus:bg-white focus:border-[#FF4D00] focus:ring-2 focus:ring-[#FF4D00]/15 outline-hidden transition"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <span className="text-xs font-bold text-zinc-700 block mb-1.5">
+                          Mode de règlement du trajet
+                        </span>
+                        <div className="w-full min-h-[44px] px-3.5 py-2.5 bg-zinc-100 border border-zinc-300 rounded-xl text-zinc-950 text-sm font-semibold flex items-center gap-2">
+                          <Wallet className="w-4 h-4 text-[#FF4D00] shrink-0" />
+                          <span>Espèces directement au chauffeur à la fin du trajet</span>
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                        <div className="sm:col-span-2">
+                          <label className="text-xs font-bold text-zinc-700 block mb-1.5">
+                            Description du colis *
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={parcelDesc}
+                            onChange={(e) => setParcelDesc(e.target.value)}
+                            placeholder="Ex: Robe sous pli scellé, Médicaments, Pièces..."
+                            className="w-full min-h-[44px] px-3.5 py-2.5 bg-zinc-50 border border-zinc-300 rounded-xl text-zinc-950 placeholder:text-zinc-400 text-sm focus:bg-white focus:border-[#FF4D00] focus:ring-2 focus:ring-[#FF4D00]/15 outline-hidden transition"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-xs font-bold text-zinc-700 block mb-1.5">
+                            Poids approx. (kg)
+                          </label>
+                          <input
+                            type="number"
+                            min="0.5"
+                            step="0.5"
+                            value={parcelWeight}
+                            onChange={(e) => setParcelWeight(Number(e.target.value))}
+                            className="w-full min-h-[44px] px-3.5 py-2.5 bg-zinc-50 border border-zinc-300 rounded-xl text-zinc-950 text-sm focus:bg-white focus:border-[#FF4D00] outline-hidden font-mono tabular-nums transition"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                        <div>
+                          <label className="text-xs font-bold text-zinc-700 block mb-1.5">
+                            Montant à encaisser (COD vendeur)
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="500"
+                            value={codAmount}
+                            onChange={(e) => setCodAmount(Number(e.target.value))}
+                            placeholder="0 si aucun encaissement"
+                            className="w-full min-h-[44px] px-3.5 py-2.5 bg-zinc-50 border border-zinc-300 rounded-xl text-zinc-950 text-sm focus:bg-white focus:border-[#FF4D00] outline-hidden font-mono tabular-nums transition"
+                          />
+                        </div>
+
+                        <div>
+                          <span className="text-xs font-bold text-zinc-700 block mb-1.5">
+                            Mode de paiement de la course
+                          </span>
+                          <div className="w-full min-h-[44px] px-3.5 py-2.5 bg-zinc-100 border border-zinc-300 rounded-xl text-zinc-950 text-sm font-semibold flex items-center gap-2">
+                            <Wallet className="w-4 h-4 text-[#FF4D00] shrink-0" />
+                            <span>Espèces à la livraison (Livreur)</span>
+                          </div>
+                        </div>
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -1094,7 +1412,7 @@ export const ClientPortal: React.FC = () => {
                   <div className="flex items-center justify-between border-b border-zinc-800 pb-4">
                     <div>
                       <span className="text-[11px] font-bold uppercase tracking-widest text-[#FF4D00]">
-                        Devis Instantané
+                        {isTaxiMode ? 'Course Taxi Estimée' : 'Devis Instantané'}
                       </span>
                       <div className="text-2xl sm:text-3xl font-black tracking-tight font-mono tabular-nums text-white mt-0.5">
                         {formatFCFA(estimatedPrice)}
@@ -1124,7 +1442,7 @@ export const ClientPortal: React.FC = () => {
                             Départ · {pickupCommune}
                           </div>
                           <div className="font-bold text-white truncate">
-                            {pickupQuartier || 'Quartier de ramassage'}
+                            {pickupQuartier || 'Quartier de départ'}
                           </div>
                         </div>
                         <div>
@@ -1132,7 +1450,7 @@ export const ClientPortal: React.FC = () => {
                             Arrivée · {deliveryCommune}
                           </div>
                           <div className="font-bold text-white truncate">
-                            {deliveryQuartier || 'Quartier de livraison'}
+                            {deliveryQuartier || 'Quartier de destination'}
                           </div>
                         </div>
                       </div>
@@ -1140,7 +1458,9 @@ export const ClientPortal: React.FC = () => {
                     <div className="pt-2 border-t border-zinc-800 flex items-center justify-between text-[11px] text-zinc-400">
                       <span>{routeEstimate.routeLabel}</span>
                       <span className="font-mono text-zinc-200 font-semibold tabular-nums">
-                        {parcelWeight} kg
+                        {isTaxiMode
+                          ? `${passengerCount} pass. · ${TAXI_VEHICLE_LABELS[taxiVehicle]}`
+                          : `${parcelWeight} kg`}
                       </span>
                     </div>
                   </div>
@@ -1182,7 +1502,7 @@ export const ClientPortal: React.FC = () => {
                   <div className="flex items-center justify-between text-xs text-zinc-400 px-1">
                     <span className="flex items-center gap-1.5">
                       <Wallet className="w-3.5 h-3.5 text-[#FF4D00]" />
-                      Paiement en espèces au livreur
+                      {isTaxiMode ? 'Paiement en espèces au chauffeur' : 'Paiement en espèces au livreur'}
                     </span>
                     <span className="flex items-center gap-1 text-zinc-300 font-semibold">
                       <KeyRound className="w-3.5 h-3.5 text-[#FF4D00]" /> OTP 4 chiffres
@@ -1198,11 +1518,11 @@ export const ClientPortal: React.FC = () => {
                     {isSubmitting ? (
                       <>
                         <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Création de la commande...</span>
+                        <span>{isTaxiMode ? 'Réservation du Taxi...' : 'Création de la commande...'}</span>
                       </>
                     ) : (
                       <>
-                        <span>Confirmer &amp; Commander</span>
+                        <span>{isTaxiMode ? 'Réserver le Taxi' : 'Confirmer & Commander'}</span>
                         <span className="font-mono tabular-nums">· {formatFCFA(estimatedPrice)}</span>
                         <ArrowRight className="w-4 h-4" />
                       </>
@@ -1233,35 +1553,38 @@ export const ClientPortal: React.FC = () => {
                     </div>
                   ) : (
                     <div className="space-y-2">
-                      {recentOrdersPreview.map((ord) => (
-                        <div
-                          key={ord.id}
-                          className="rounded-2xl bg-zinc-900/90 border border-zinc-800 p-3 flex items-center justify-between gap-2.5 hover:border-zinc-700 transition"
-                        >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2">
-                              <span className="font-mono text-xs font-bold text-[#FF4D00]">
-                                {ord.tracking_number}
-                              </span>
-                              <span className="text-[10px] text-zinc-400 truncate">
-                                · {ORDER_STATUS_LABELS[ord.status]}
-                              </span>
-                            </div>
-                            <div className="text-xs text-zinc-200 font-medium truncate mt-0.5">
-                              {ord.pickup_quartier} → {ord.delivery_quartier}
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => handlePrefillFromOrder(ord)}
-                            className="min-h-[38px] shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-white text-[11px] font-bold transition"
-                            title="Réutiliser ce trajet"
+                      {recentOrdersPreview.map((ord) => {
+                        const ordInfo = parseOrderServiceInfo(ord);
+                        return (
+                          <div
+                            key={ord.id}
+                            className="rounded-2xl bg-zinc-900/90 border border-zinc-800 p-3 flex items-center justify-between gap-2.5 hover:border-zinc-700 transition"
                           >
-                            <RotateCcw className="w-3 h-3 text-[#FF4D00]" />
-                            <span>Rejouer</span>
-                          </button>
-                        </div>
-                      ))}
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <span className="font-mono text-xs font-bold text-[#FF4D00]">
+                                  {ord.tracking_number}
+                                </span>
+                                <span className="text-[10px] text-zinc-400 truncate">
+                                  · {ordInfo.isTaxi ? 'Taxi' : 'Colis'} · {getOrderStatusLabel(ord.status, ordInfo.serviceType)}
+                                </span>
+                              </div>
+                              <div className="text-xs text-zinc-200 font-medium truncate mt-0.5">
+                                {ord.pickup_quartier} → {ord.delivery_quartier}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handlePrefillFromOrder(ord)}
+                              className="min-h-[38px] shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-white text-[11px] font-bold transition"
+                              title="Réutiliser ce trajet"
+                            >
+                              <RotateCcw className="w-3 h-3 text-[#FF4D00]" />
+                              <span>Rejouer</span>
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -1270,8 +1593,16 @@ export const ClientPortal: React.FC = () => {
           </motion.div>
         )}
 
-        {/* TAB 2: MES COMMANDES (STRICT ISOLATION + OTP SUR TOUTES LES COMMANDES) */}
-        {activeTab === 'orders' && (
+        {/* TAB 2: MES COMMANDES (STRICT ISOLATION + COLIS & TAXI + OTP) */}
+        {activeTab === 'orders' && (() => {
+          const taxiOrdersCount = clientOrders.filter((o) => parseOrderServiceInfo(o).isTaxi).length;
+          const parcelOrdersCount = clientOrders.length - taxiOrdersCount;
+          const filteredClientOrders = clientOrders.filter((o) => {
+            if (ordersServiceFilter === 'all') return true;
+            return parseOrderServiceInfo(o).serviceType === ordersServiceFilter;
+          });
+
+          return (
           <motion.div
             key="client-orders"
             initial={{ opacity: 0, y: 10 }}
@@ -1280,48 +1611,92 @@ export const ClientPortal: React.FC = () => {
             transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
             className="space-y-4"
           >
-            <div className="rounded-3xl bg-zinc-950 border border-zinc-800/90 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="rounded-3xl bg-zinc-950 border border-zinc-800/90 p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div>
                 <span className="text-[11px] font-bold uppercase tracking-widest text-[#FF4D00]">
                   Suivi &amp; Historique
                 </span>
                 <h2 className="text-base sm:text-lg font-extrabold text-white tracking-tight mt-0.5">
-                  Mes Commandes ({clientOrders.length})
+                  Mes Courses Colis &amp; Taxi ({clientOrders.length})
                 </h2>
               </div>
-              <button
-                type="button"
-                onClick={() => setActiveTab('create')}
-                className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-[#FF4D00] hover:bg-orange-500 text-white text-xs font-extrabold shadow-md shadow-orange-950/40 transition active:scale-[0.98]"
-              >
-                <Plus className="w-4 h-4" /> Nouvelle Course
-              </button>
-            </div>
-
-            {clientOrders.length === 0 ? (
-              <div className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl p-8 sm:p-10 text-center space-y-3 shadow-xl">
-                <div className="w-14 h-14 rounded-2xl bg-zinc-100 border border-zinc-200 flex items-center justify-center mx-auto">
-                  <Package className="w-7 h-7 text-[#FF4D00]" />
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex items-center gap-1 bg-zinc-900 p-1 rounded-2xl border border-zinc-800">
+                  <button
+                    type="button"
+                    onClick={() => setOrdersServiceFilter('all')}
+                    className={`min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-bold transition whitespace-nowrap ${
+                      ordersServiceFilter === 'all' ? 'bg-white text-zinc-950' : 'text-zinc-300 hover:text-white'
+                    }`}
+                  >
+                    Toutes ({clientOrders.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOrdersServiceFilter('livraison')}
+                    className={`min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-bold transition whitespace-nowrap ${
+                      ordersServiceFilter === 'livraison' ? 'bg-white text-zinc-950' : 'text-zinc-300 hover:text-white'
+                    }`}
+                  >
+                    Colis ({parcelOrdersCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOrdersServiceFilter('transport_taxi')}
+                    className={`min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-bold transition whitespace-nowrap ${
+                      ordersServiceFilter === 'transport_taxi' ? 'bg-[#FF4D00] text-white' : 'text-zinc-300 hover:text-white'
+                    }`}
+                  >
+                    Taxi ({taxiOrdersCount})
+                  </button>
                 </div>
-                <h3 className="text-base font-extrabold text-zinc-950">
-                  Vous n&apos;avez aucune commande pour le moment
-                </h3>
-                <p className="text-xs text-zinc-500 max-w-sm mx-auto leading-relaxed">
-                  Créez votre première demande de livraison pour obtenir un numéro de suivi et votre code OTP de remise.
-                </p>
+
                 <button
                   type="button"
                   onClick={() => setActiveTab('create')}
+                  className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-[#FF4D00] hover:bg-orange-500 text-white text-xs font-extrabold shadow-md shadow-orange-950/40 transition active:scale-[0.98]"
+                >
+                  <Plus className="w-4 h-4" /> Nouvelle Course
+                </button>
+              </div>
+            </div>
+
+            {filteredClientOrders.length === 0 ? (
+              <div className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl p-8 sm:p-10 text-center space-y-3 shadow-xl">
+                <div className="w-14 h-14 rounded-2xl bg-zinc-100 border border-zinc-200 flex items-center justify-center mx-auto">
+                  {ordersServiceFilter === 'transport_taxi' ? (
+                    <Car className="w-7 h-7 text-[#FF4D00]" />
+                  ) : (
+                    <Package className="w-7 h-7 text-[#FF4D00]" />
+                  )}
+                </div>
+                <h3 className="text-base font-extrabold text-zinc-950">
+                  {ordersServiceFilter === 'transport_taxi'
+                    ? 'Aucune course Taxi enregistrée pour le moment'
+                    : 'Vous n’avez aucune commande pour le moment'}
+                </h3>
+                <p className="text-xs text-zinc-500 max-w-sm mx-auto leading-relaxed">
+                  Créez votre première demande de livraison ou réservation Taxi pour obtenir un numéro de suivi et votre code OTP.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (ordersServiceFilter === 'transport_taxi') {
+                      setServiceType('transport_taxi');
+                    }
+                    setActiveTab('create');
+                  }}
                   className="min-h-[44px] inline-flex items-center gap-2 px-5 py-2.5 bg-[#FF4D00] hover:bg-orange-500 text-white rounded-xl text-xs font-extrabold shadow-md transition mt-2"
                 >
-                  <PackagePlus className="w-4 h-4" /> Créer ma première livraison
+                  <Plus className="w-4 h-4" /> Créer une course
                 </button>
               </div>
             ) : (
               <div className="space-y-4">
-                {clientOrders.map((ord) => {
+                {filteredClientOrders.map((ord) => {
                   const displayOtp = ord.otp_code || ord.confirmation_code;
                   const isMapExpanded = expandedMapOrderId === ord.id;
+                  const ordInfo = parseOrderServiceInfo(ord);
                   return (
                     <article
                       key={ord.id}
@@ -1332,6 +1707,25 @@ export const ClientPortal: React.FC = () => {
                           <div className="flex flex-wrap items-center gap-2.5">
                             <span className="font-mono font-black text-base text-[#FF4D00]">
                               {ord.tracking_number}
+                            </span>
+                            <span
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-extrabold border ${
+                                ordInfo.isTaxi
+                                  ? 'bg-orange-50 text-[#FF4D00] border-orange-200'
+                                  : 'bg-zinc-100 text-zinc-800 border-zinc-200'
+                              }`}
+                            >
+                              {ordInfo.isTaxi ? (
+                                <>
+                                  <Users className="w-3.5 h-3.5" />
+                                  Taxi · {ordInfo.passengerCount} pass. · {ordInfo.vehicleLabel}
+                                </>
+                              ) : (
+                                <>
+                                  <Package className="w-3.5 h-3.5" />
+                                  Colis
+                                </>
+                              )}
                             </span>
                             <span
                               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
@@ -1347,7 +1741,7 @@ export const ClientPortal: React.FC = () => {
                                   ORDER_STATUS_COLORS[ord.status]?.dot || 'bg-[#FF4D00]'
                                 }`}
                               />
-                              {ORDER_STATUS_LABELS[ord.status]}
+                              {getOrderStatusLabel(ord.status, ordInfo.serviceType)}
                             </span>
                             {ord.estimated_distance_km && (
                               <span className="text-[11px] font-mono font-semibold text-zinc-500 tabular-nums">
@@ -1355,7 +1749,7 @@ export const ClientPortal: React.FC = () => {
                               </span>
                             )}
                           </div>
-                          <p className="text-sm text-zinc-900 font-bold">{ord.parcel_description}</p>
+                          <p className="text-sm text-zinc-900 font-bold">{ordInfo.cleanDescription}</p>
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1395,17 +1789,21 @@ export const ClientPortal: React.FC = () => {
                         </div>
                       </div>
 
-                      {/* Universal 4-digit OTP Code banner for every delivery */}
+                      {/* Universal 4-digit OTP Code banner for every parcel delivery or taxi ride */}
                       {displayOtp && (
                         <div className="p-3.5 bg-zinc-950 text-white rounded-2xl text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                           <div>
                             <span className="font-bold text-[#FF4D00] flex items-center gap-1.5 uppercase tracking-wider text-[11px]">
                               <KeyRound className="w-4 h-4" />
-                              Code OTP Client de Remise
+                              {ordInfo.isTaxi ? 'Code OTP de Fin de Course Taxi' : 'Code OTP Client de Remise'}
                             </span>
                             <p className="text-[11px] text-zinc-300 mt-1">
                               {ord.status === 'livree'
-                                ? 'Livraison confirmée avec succès grâce à ce code OTP.'
+                                ? ordInfo.isTaxi
+                                  ? 'Course Taxi confirmée avec succès grâce à ce code OTP.'
+                                  : 'Livraison confirmée avec succès grâce à ce code OTP.'
+                                : ordInfo.isTaxi
+                                ? 'Communiquez ce code à 4 chiffres au chauffeur uniquement lorsque vous êtes arrivé à destination.'
                                 : 'Communiquez ce code à 4 chiffres au livreur uniquement lors de la remise effective du colis.'}
                             </p>
                           </div>
@@ -1440,7 +1838,7 @@ export const ClientPortal: React.FC = () => {
 
                         <div className="p-3 rounded-2xl bg-zinc-50 border border-zinc-200">
                           <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 block">
-                            Coursier assigné
+                            {ordInfo.isTaxi ? 'Chauffeur assigné' : 'Coursier assigné'}
                           </span>
                           {ord.courier_name ? (
                             <div className="font-bold text-emerald-700 mt-0.5 flex items-center justify-between gap-2">
@@ -1497,7 +1895,7 @@ export const ClientPortal: React.FC = () => {
                               className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-100 border border-zinc-200 text-[11px] font-medium text-zinc-700"
                             >
                               <Clock className="w-3 h-3 text-[#FF4D00]" />
-                              {ORDER_STATUS_LABELS[h.status] || h.status} ·{' '}
+                              {getOrderStatusLabel(h.status, ordInfo.serviceType)} ·{' '}
                               <span className="font-mono tabular-nums text-zinc-500">
                                 {new Date(h.changed_at).toLocaleTimeString('fr-FR', {
                                   hour: '2-digit',
@@ -1514,7 +1912,8 @@ export const ClientPortal: React.FC = () => {
               </div>
             )}
           </motion.div>
-        )}
+          );
+        })()}
 
         {/* TAB 3: MES ADRESSES ENREGISTRÉES */}
         {activeTab === 'addresses' && (

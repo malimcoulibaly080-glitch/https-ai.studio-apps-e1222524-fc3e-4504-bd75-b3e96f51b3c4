@@ -15,8 +15,17 @@ import {
   checkRegistrationCapacity,
   isBlockedGoogleSessionForRole,
 } from './src/lib/security.ts';
-import { estimateBamakoDeliveryFee, estimateBamakoDistanceAndDuration } from './src/lib/zones.ts';
-import { isValidStatusTransition } from './src/lib/tracking.ts';
+import {
+  estimateBamakoDeliveryFee,
+  estimateBamakoDistanceAndDuration,
+  estimateBamakoTaxiFee,
+} from './src/lib/zones.ts';
+import {
+  buildTaxiOrderDescription,
+  isValidStatusTransition,
+  normalizeTaxiVehiclePreference,
+  parseOrderServiceInfo,
+} from './src/lib/tracking.ts';
 import {
   createAdminClient,
   extractCredentials,
@@ -643,6 +652,9 @@ interface ServerOrder {
   delivery_contact_phone: string;
   delivery_lat?: number;
   delivery_lng?: number;
+  service_type?: 'livraison' | 'transport_taxi';
+  passenger_count?: number;
+  ride_vehicle_preference?: 'moto' | 'tricycle' | 'voiture';
   parcel_description: string;
   parcel_weight_kg?: number;
   delivery_fee_fcfa: number;
@@ -901,8 +913,17 @@ function enrichOrderWithGeo<T extends Record<string, any>>(order: T): T {
       ? serverCourierLocationStore.get(String(order.courier_id))
       : undefined;
 
+  const serviceInfo = parseOrderServiceInfo(order);
+
   return {
     ...order,
+    service_type: serviceInfo.serviceType,
+    ...(serviceInfo.isTaxi
+      ? {
+          passenger_count: serviceInfo.passengerCount,
+          ride_vehicle_preference: serviceInfo.vehiclePreference,
+        }
+      : {}),
     pickup_lat,
     pickup_lng,
     delivery_lat,
@@ -6046,6 +6067,27 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
   }
 
   const b = req.body;
+  const serviceType: 'livraison' | 'transport_taxi' =
+    b.service_type === 'transport_taxi' ? 'transport_taxi' : 'livraison';
+  const isTaxiService = serviceType === 'transport_taxi';
+  const rideVehicle = normalizeTaxiVehiclePreference(b.ride_vehicle_preference);
+  const maxPassengers = rideVehicle === 'moto' ? 1 : rideVehicle === 'tricycle' ? 3 : 4;
+  const passengerCount = isTaxiService
+    ? Math.min(maxPassengers, Math.max(1, Math.round(Number(b.passenger_count || 1))))
+    : 1;
+
+  const effectiveDeliveryContactName =
+    sanitizeText(b.delivery_contact_name) || (isTaxiService ? sanitizeText(b.pickup_contact_name) : '');
+  const effectiveDeliveryContactPhone =
+    validateMaliPhone(b.delivery_contact_phone)
+      ? sanitizeText(b.delivery_contact_phone)
+      : isTaxiService && validateMaliPhone(b.pickup_contact_phone)
+      ? sanitizeText(b.pickup_contact_phone)
+      : '';
+  const effectiveDescription = isTaxiService
+    ? buildTaxiOrderDescription(sanitizeText(b.parcel_description), passengerCount, rideVehicle)
+    : sanitizeText(b.parcel_description);
+
   if (
     !sanitizeText(b.pickup_commune) ||
     !sanitizeText(b.pickup_quartier) ||
@@ -6053,20 +6095,24 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
     !validateMaliPhone(b.pickup_contact_phone) ||
     !sanitizeText(b.delivery_commune) ||
     !sanitizeText(b.delivery_quartier) ||
-    !sanitizeText(b.delivery_contact_name) ||
-    !validateMaliPhone(b.delivery_contact_phone) ||
-    !sanitizeText(b.parcel_description)
+    !effectiveDeliveryContactName ||
+    !effectiveDeliveryContactPhone ||
+    !effectiveDescription
   ) {
     res.status(400).json({
       success: false,
-      error: 'Coordonnées expéditeur/destinataire ou description du colis invalides.',
+      error: isTaxiService
+        ? 'Point de prise en charge, destination ou téléphone passager invalide.'
+        : 'Coordonnées expéditeur/destinataire ou description du colis invalides.',
     });
     return;
   }
 
   const now = new Date().toISOString();
-  const weightKg = Math.max(0.5, Number(b.parcel_weight_kg || 1));
-  const feeFcfa = estimateBamakoDeliveryFee(b.pickup_commune as any, b.delivery_commune as any, weightKg);
+  const weightKg = isTaxiService ? 1 : Math.max(0.5, Number(b.parcel_weight_kg || 1));
+  const feeFcfa = isTaxiService
+    ? estimateBamakoTaxiFee(b.pickup_commune as any, b.delivery_commune as any, passengerCount, rideVehicle)
+    : estimateBamakoDeliveryFee(b.pickup_commune as any, b.delivery_commune as any, weightKg);
   const distanceEst = estimateBamakoDistanceAndDuration(b.pickup_commune, b.delivery_commune);
 
   const pickupLatNum = Number(b.pickup_lat);
@@ -6112,12 +6158,12 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
     delivery_commune: sanitizeText(b.delivery_commune),
     delivery_quartier: sanitizeText(b.delivery_quartier),
     delivery_address: sanitizeText(b.delivery_address) || 'Non spécifié',
-    delivery_contact_name: sanitizeText(b.delivery_contact_name),
-    delivery_contact_phone: sanitizeText(b.delivery_contact_phone),
-    parcel_description: sanitizeText(b.parcel_description),
+    delivery_contact_name: effectiveDeliveryContactName,
+    delivery_contact_phone: effectiveDeliveryContactPhone,
+    parcel_description: effectiveDescription,
     parcel_weight_kg: weightKg,
     delivery_fee_fcfa: feeFcfa,
-    cod_amount_fcfa: Math.max(0, Number(b.cod_amount_fcfa || 0)),
+    cod_amount_fcfa: isTaxiService ? 0 : Math.max(0, Number(b.cod_amount_fcfa || 0)),
     estimated_distance_km: Number.isFinite(Number(b.estimated_distance_km))
       ? Number(b.estimated_distance_km)
       : gpsDistanceKm,
@@ -6131,7 +6177,9 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
         changed_at: now,
         changed_by_name: sanitizeText(b.client_name || authCheck.user.full_name || b.pickup_contact_name),
         changed_by_id: ownerUserId,
-        note: 'Création de la commande de livraison',
+        note: isTaxiService
+          ? `Demande Taxi (${passengerCount} passager${passengerCount > 1 ? 's' : ''})`
+          : 'Création de la commande de livraison',
       },
     ],
     payment_status: 'en_attente' as const,
@@ -6148,6 +6196,12 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
     pickup_lng: pickupCoords.lng,
     delivery_lat: deliveryCoords.lat,
     delivery_lng: deliveryCoords.lng,
+  };
+
+  const servicePayload = {
+    service_type: serviceType,
+    passenger_count: passengerCount,
+    ride_vehicle_preference: isTaxiService ? rideVehicle : null,
   };
 
   if (authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin()) {
@@ -6187,6 +6241,15 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
       // ignore if optional GPS columns are not yet present in DB
     }
 
+    try {
+      await supabaseAdmin
+        .from('orders')
+        .update(servicePayload as any)
+        .eq('id', coreOrder.id);
+    } catch {
+      // ignore if migration 13_taxi_transport_service.sql is not yet applied
+    }
+
     const { error: payInsertErr } = await supabaseAdmin.from('payments').insert([
       {
         id: crypto.randomUUID(),
@@ -6198,7 +6261,7 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
         provider: coreOrder.payment_provider,
         status: 'en_attente',
         webhook_verified: false,
-        notes: `Facturation livraison ${coreOrder.tracking_number} (${coreOrder.delivery_fee_fcfa} FCFA)`,
+        notes: `${isTaxiService ? 'Facturation Taxi' : 'Facturation livraison'} ${coreOrder.tracking_number} (${coreOrder.delivery_fee_fcfa} FCFA)`,
       },
     ]);
     if (payInsertErr) {
@@ -6210,7 +6273,7 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
         {
           order_id: coreOrder.id,
           status: 'en_attente',
-          note: 'Création de la commande',
+          note: isTaxiService ? 'Demande de course Taxi' : 'Création de la commande',
           changed_by_id: ownerUserId,
           changed_by_name: coreOrder.client_name,
         },
@@ -6223,7 +6286,7 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
           action: 'ORDER_CREATED',
           entity_type: 'order',
           entity_id: coreOrder.id,
-          details: `Commande ${coreOrder.tracking_number} créée`,
+          details: `${isTaxiService ? 'Course Taxi' : 'Commande'} ${coreOrder.tracking_number} créée`,
         },
       ]);
     } catch {
@@ -6237,6 +6300,13 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
   const order: ServerOrder = {
     ...coreOrder,
     ...geoPayload,
+    service_type: serviceType,
+    ...(isTaxiService
+      ? {
+          passenger_count: passengerCount,
+          ride_vehicle_preference: rideVehicle,
+        }
+      : {}),
   };
   serverOrders.set(order.id, order);
 
@@ -6247,12 +6317,14 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
     action: 'ORDER_CREATED',
     entity_type: 'order',
     entity_id: order.id,
-    details: `Commande ${order.tracking_number} (${order.pickup_quartier} -> ${order.delivery_quartier}, ${order.estimated_distance_km} km, ${order.delivery_fee_fcfa} FCFA)`,
+    details: `${isTaxiService ? `Course Taxi (${passengerCount} pass.)` : 'Commande'} ${order.tracking_number} (${order.pickup_quartier} -> ${order.delivery_quartier}, ${order.estimated_distance_km} km, ${order.delivery_fee_fcfa} FCFA)`,
   });
 
   void sendAndLogTransactionalZomloaSms({
     phone: order.client_phone || order.pickup_contact_phone,
-    message: `BKO-Livraison : Commande ${order.tracking_number} confirmee (${order.pickup_quartier} -> ${order.delivery_quartier}, ${order.delivery_fee_fcfa} FCFA). Code livraison: ${order.otp_code}.`,
+    message: isTaxiService
+      ? `BKO-Livraison : Course Taxi ${order.tracking_number} confirmee (${order.pickup_quartier} -> ${order.delivery_quartier}, ${order.delivery_fee_fcfa} FCFA). Code fin de course: ${order.otp_code}.`
+      : `BKO-Livraison : Commande ${order.tracking_number} confirmee (${order.pickup_quartier} -> ${order.delivery_quartier}, ${order.delivery_fee_fcfa} FCFA). Code livraison: ${order.otp_code}.`,
     category: 'order_confirm',
     orderId: order.id,
     userId: order.user_id,
@@ -6265,7 +6337,9 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
   ) {
     void sendAndLogTransactionalZomloaSms({
       phone: order.delivery_contact_phone,
-      message: `BKO-Livraison : Colis ${order.tracking_number} en preparation pour vous. Code de reception a remettre au livreur: ${order.otp_code}.`,
+      message: isTaxiService
+        ? `BKO-Livraison : Course Taxi ${order.tracking_number} reservee (${order.pickup_quartier} -> ${order.delivery_quartier}). Code OTP: ${order.otp_code}.`
+        : `BKO-Livraison : Colis ${order.tracking_number} en preparation pour vous. Code de reception a remettre au livreur: ${order.otp_code}.`,
       category: 'order_confirm',
       orderId: order.id,
     });
@@ -6475,9 +6549,12 @@ app.post('/api/orders/accept-mission', async (req: Request, res: Response) => {
       return;
     }
     if (rpcRes?.order) {
+      const acceptedInfo = parseOrderServiceInfo(rpcRes.order);
       void sendAndLogTransactionalZomloaSms({
         phone: rpcRes.order.client_phone || rpcRes.order.pickup_contact_phone,
-        message: `BKO-Livraison : Votre commande ${rpcRes.order.tracking_number} a ete acceptee par le livreur ${rpcRes.order.courier_name || ''}.`.trim(),
+        message: acceptedInfo.isTaxi
+          ? `BKO-Livraison : Votre course Taxi ${rpcRes.order.tracking_number} a ete acceptee par ${rpcRes.order.courier_name || 'un chauffeur'}.`.trim()
+          : `BKO-Livraison : Votre commande ${rpcRes.order.tracking_number} a ete acceptee par le livreur ${rpcRes.order.courier_name || ''}.`.trim(),
         category: 'mission_update',
         orderId,
         userId: rpcRes.order.user_id || null,
@@ -6486,7 +6563,7 @@ app.post('/api/orders/accept-mission', async (req: Request, res: Response) => {
     res.status(200).json({
       success: true,
       message: 'Mission acceptée avec succès et attribuée à votre compte.',
-      order: stripOrderSecretsForCourier(rpcRes.order),
+      order: enrichOrderWithGeo(stripOrderSecretsForCourier(rpcRes.order)),
       orderId,
       courierId: effectiveCourierId,
     });
@@ -6592,9 +6669,12 @@ app.post('/api/orders/accept-mission', async (req: Request, res: Response) => {
     details: `Mission ${existingOrder.tracking_number} attribuée exclusivement à ${registeredCourier.full_name}`,
   });
 
+  const acceptedInfoLocal = parseOrderServiceInfo(existingOrder);
   void sendAndLogTransactionalZomloaSms({
     phone: existingOrder.client_phone || existingOrder.pickup_contact_phone,
-    message: `BKO-Livraison : Votre commande ${existingOrder.tracking_number} a ete prise en charge par le livreur ${registeredCourier.full_name}.`,
+    message: acceptedInfoLocal.isTaxi
+      ? `BKO-Livraison : Votre course Taxi ${existingOrder.tracking_number} a ete prise en charge par ${registeredCourier.full_name}.`
+      : `BKO-Livraison : Votre commande ${existingOrder.tracking_number} a ete prise en charge par le livreur ${registeredCourier.full_name}.`,
     category: 'mission_update',
     orderId: existingOrder.id,
     userId: existingOrder.user_id,
@@ -6603,7 +6683,7 @@ app.post('/api/orders/accept-mission', async (req: Request, res: Response) => {
   res.status(200).json({
     success: true,
     message: 'Mission acceptée avec succès et attribuée à votre compte.',
-    order: stripOrderSecretsForCourier(existingOrder),
+    order: enrichOrderWithGeo(stripOrderSecretsForCourier(existingOrder)),
     orderId,
     courierId: registeredCourier.id,
     acceptedAt: now,
@@ -6673,14 +6753,18 @@ app.post('/api/orders/update-status', async (req: Request, res: Response) => {
     }
 
     if (newStatus === 'recuperation_effectuee' || newStatus === 'en_livraison') {
+      const ordInfo = parseOrderServiceInfo(ord);
       const targetPhone =
         newStatus === 'en_livraison'
           ? ord.delivery_contact_phone || ord.client_phone
           : ord.client_phone || ord.pickup_contact_phone;
-      const msg =
-        newStatus === 'en_livraison'
-          ? `BKO-Livraison : Votre colis ${ord.tracking_number} est en cours de livraison.`
-          : `BKO-Livraison : Votre colis ${ord.tracking_number} a ete recupere par le livreur.`;
+      const msg = ordInfo.isTaxi
+        ? newStatus === 'en_livraison'
+          ? `BKO-Livraison : Votre trajet Taxi ${ord.tracking_number} est en cours vers ${ord.delivery_quartier}.`
+          : `BKO-Livraison : Prise en charge Taxi ${ord.tracking_number} confirmee.`
+        : newStatus === 'en_livraison'
+        ? `BKO-Livraison : Votre colis ${ord.tracking_number} est en cours de livraison.`
+        : `BKO-Livraison : Votre colis ${ord.tracking_number} a ete recupere par le livreur.`;
       void sendAndLogTransactionalZomloaSms({
         phone: targetPhone,
         message: msg,
@@ -6692,7 +6776,7 @@ app.post('/api/orders/update-status', async (req: Request, res: Response) => {
 
     res.status(200).json({
       success: true,
-      order: isAdmin ? rpcRes.order : stripOrderSecretsForCourier(rpcRes.order),
+      order: enrichOrderWithGeo(isAdmin ? rpcRes.order : stripOrderSecretsForCourier(rpcRes.order)),
     });
     return;
   }
@@ -6731,14 +6815,18 @@ app.post('/api/orders/update-status', async (req: Request, res: Response) => {
   });
 
   if (newStatus === 'recuperation_effectuee' || newStatus === 'en_livraison') {
+    const localOrdInfo = parseOrderServiceInfo(order);
     const targetPhone =
       newStatus === 'en_livraison'
         ? order.delivery_contact_phone || order.client_phone
         : order.client_phone || order.pickup_contact_phone;
-    const msg =
-      newStatus === 'en_livraison'
-        ? `BKO-Livraison : Votre colis ${order.tracking_number} est en cours de livraison.`
-        : `BKO-Livraison : Votre colis ${order.tracking_number} a ete recupere par le livreur.`;
+    const msg = localOrdInfo.isTaxi
+      ? newStatus === 'en_livraison'
+        ? `BKO-Livraison : Votre trajet Taxi ${order.tracking_number} est en cours vers ${order.delivery_quartier}.`
+        : `BKO-Livraison : Prise en charge Taxi ${order.tracking_number} confirmee.`
+      : newStatus === 'en_livraison'
+      ? `BKO-Livraison : Votre colis ${order.tracking_number} est en cours de livraison.`
+      : `BKO-Livraison : Votre colis ${order.tracking_number} a ete recupere par le livreur.`;
     void sendAndLogTransactionalZomloaSms({
       phone: targetPhone,
       message: msg,
@@ -6750,7 +6838,7 @@ app.post('/api/orders/update-status', async (req: Request, res: Response) => {
 
   res.status(200).json({
     success: true,
-    order: isAdmin ? order : stripOrderSecretsForCourier(order),
+    order: enrichOrderWithGeo(isAdmin ? order : stripOrderSecretsForCourier(order)),
   });
 });
 
@@ -6798,10 +6886,13 @@ async function handleOtpDeliveryConfirmation(req: Request, res: Response) {
       });
       return;
     }
+    const otpOrderInfo = parseOrderServiceInfo(rpcRes?.order || {});
     if (rpcRes?.order) {
       void sendAndLogTransactionalZomloaSms({
         phone: rpcRes.order.client_phone || rpcRes.order.pickup_contact_phone,
-        message: `BKO-Livraison : Commande ${rpcRes.order.tracking_number} livree avec succes. Merci de votre confiance.`,
+        message: otpOrderInfo.isTaxi
+          ? `BKO-Livraison : Course Taxi ${rpcRes.order.tracking_number} terminee avec succes. Merci de votre confiance.`
+          : `BKO-Livraison : Commande ${rpcRes.order.tracking_number} livree avec succes. Merci de votre confiance.`,
         category: 'mission_update',
         orderId,
         userId: rpcRes.order.user_id || null,
@@ -6809,9 +6900,11 @@ async function handleOtpDeliveryConfirmation(req: Request, res: Response) {
     }
     res.status(200).json({
       success: true,
-      message: 'Livraison confirmée avec succès via le code OTP client !',
+      message: otpOrderInfo.isTaxi
+        ? 'Course Taxi clôturée avec succès via le code OTP client !'
+        : 'Livraison confirmée avec succès via le code OTP client !',
       deliveredAt: rpcRes.order?.delivered_at,
-      order: stripOrderSecretsForCourier(rpcRes.order),
+      order: enrichOrderWithGeo(stripOrderSecretsForCourier(rpcRes.order)),
       courierEarningsFcfa: Number(rpcRes.courier_earnings_fcfa || 0),
     });
     return;
@@ -6886,9 +6979,12 @@ async function handleOtpDeliveryConfirmation(req: Request, res: Response) {
     details: `Commande ${order.tracking_number} livrée (OTP validé). Commission livreur: ${earnings} FCFA`,
   });
 
+  const localOtpOrderInfo = parseOrderServiceInfo(order);
   void sendAndLogTransactionalZomloaSms({
     phone: order.client_phone || order.pickup_contact_phone,
-    message: `BKO-Livraison : Commande ${order.tracking_number} livree avec succes. Merci de votre confiance.`,
+    message: localOtpOrderInfo.isTaxi
+      ? `BKO-Livraison : Course Taxi ${order.tracking_number} terminee avec succes. Merci de votre confiance.`
+      : `BKO-Livraison : Commande ${order.tracking_number} livree avec succes. Merci de votre confiance.`,
     category: 'mission_update',
     orderId: order.id,
     userId: order.user_id,
@@ -6896,9 +6992,11 @@ async function handleOtpDeliveryConfirmation(req: Request, res: Response) {
 
   res.status(200).json({
     success: true,
-    message: 'Livraison confirmée avec succès via le code OTP client !',
+    message: localOtpOrderInfo.isTaxi
+      ? 'Course Taxi clôturée avec succès via le code OTP client !'
+      : 'Livraison confirmée avec succès via le code OTP client !',
     deliveredAt: now,
-    order: stripOrderSecretsForCourier(order),
+    order: enrichOrderWithGeo(stripOrderSecretsForCourier(order)),
     courierEarningsFcfa: earnings,
   });
 }
@@ -9041,7 +9139,7 @@ app.get('/api/tracking/:code', async (req: Request, res: Response) => {
       const supabaseAdmin = createAdminClient();
       const { data } = await supabaseAdmin
         .from('orders')
-        .select('id, user_id, tracking_number, status, courier_id, pickup_commune, pickup_quartier, delivery_commune, delivery_quartier, estimated_distance_km, estimated_duration_min, status_history')
+        .select('id, user_id, tracking_number, status, courier_id, pickup_commune, pickup_quartier, delivery_commune, delivery_quartier, parcel_description, estimated_distance_km, estimated_duration_min, status_history')
         .ilike('tracking_number', sanitized)
         .maybeSingle();
       if (data) matchedOrder = data;
@@ -9112,6 +9210,13 @@ app.get('/api/tracking/:code', async (req: Request, res: Response) => {
     trackingNumber: enriched.tracking_number,
     found: true,
     status: enriched.status,
+    service_type: enriched.service_type || 'livraison',
+    ...(enriched.service_type === 'transport_taxi'
+      ? {
+          passenger_count: enriched.passenger_count || 1,
+          ride_vehicle_preference: enriched.ride_vehicle_preference || 'voiture',
+        }
+      : {}),
     pickup_commune: enriched.pickup_commune,
     pickup_quartier: enriched.pickup_quartier,
     pickup_lat: enriched.pickup_lat,

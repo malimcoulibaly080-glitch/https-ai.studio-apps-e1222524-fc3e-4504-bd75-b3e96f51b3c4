@@ -1,8 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { formatFCFA, parseFCFA, calculateCommission, calculateDeliveryMargin } from './currency';
-import { generateTrackingNumber, isValidStatusTransition } from './tracking';
-import { estimateDeliveryFee } from './zones';
+import {
+  generateTrackingNumber,
+  isValidStatusTransition,
+  buildTaxiOrderDescription,
+  parseOrderServiceInfo,
+  getOrderStatusLabel,
+} from './tracking';
+import { estimateDeliveryFee, estimateBamakoTaxiFee } from './zones';
 import { calculateFinancialSummary } from './accounting';
 import { isValidSupabaseUrl, isValidSupabaseAnonKey, generateUuid } from './supabase';
 import {
@@ -1307,7 +1313,47 @@ test('Phase 2 & 3 GPS helpers validate Mali bounds, bearing, interpolation, anti
   );
 });
 
+test('Taxi passenger pricing & service parser support moto, tricycle, voiture and fallback encoding', () => {
+  // Base intra-commune = 1000 FCFA
+  assert.equal(estimateBamakoTaxiFee('Commune IV', 'Commune IV', 1, 'moto'), 1000);
+  // Moto-Taxi clamps passenger count > 1 to 1 (no extra surcharge)
+  assert.equal(estimateBamakoTaxiFee('Commune IV', 'Commune IV', 4, 'moto'), 1000);
+  // Tricycle adds 250 FCFA + 250 FCFA for 3rd passenger
+  assert.equal(estimateBamakoTaxiFee('Commune IV', 'Commune IV', 2, 'tricycle'), 1250);
+  assert.equal(estimateBamakoTaxiFee('Commune IV', 'Commune IV', 3, 'tricycle'), 1500);
+  // Taxi Voiture across river (base 2000 + 500 voiture + 2*250 for 4 passengers) = 3000 FCFA
+  assert.equal(estimateBamakoTaxiFee('Commune IV', 'Commune V', 4, 'voiture'), 3000);
+  // Périphérie voiture 1 passager (base 3000 + 500) = 3500 FCFA
+  assert.equal(estimateBamakoTaxiFee('Commune IV', 'Périphérie', 1, 'voiture'), 3500);
 
+  // Prefix builder + backward-compatible parser
+  const encoded = buildTaxiOrderDescription('Bagages légers', 3, 'voiture');
+  assert.match(encoded, /^\[TAXI · 3 pass\. · Taxi Voiture\]/);
+  const parsedFromPrefix = parseOrderServiceInfo({ parcel_description: encoded });
+  assert.equal(parsedFromPrefix.serviceType, 'transport_taxi');
+  assert.equal(parsedFromPrefix.isTaxi, true);
+  assert.equal(parsedFromPrefix.passengerCount, 3);
+  assert.equal(parsedFromPrefix.vehiclePreference, 'voiture');
+  assert.equal(parsedFromPrefix.cleanDescription, 'Bagages légers');
 
+  const encodedEmpty = buildTaxiOrderDescription(undefined, 2, 'tricycle');
+  assert.equal(encodedEmpty, '[TAXI · 2 pass. · Tricycle] Course transport passagers');
 
+  const parsedExplicit = parseOrderServiceInfo({
+    service_type: 'transport_taxi',
+    passenger_count: 2,
+    ride_vehicle_preference: 'tricycle',
+    parcel_description: 'Trajet marché',
+  });
+  assert.equal(parsedExplicit.isTaxi, true);
+  assert.equal(parsedExplicit.passengerCount, 2);
+  assert.equal(parsedExplicit.vehicleLabel, 'Tricycle');
 
+  const parsedColis = parseOrderServiceInfo({ parcel_description: 'Carton médicaments' });
+  assert.equal(parsedColis.serviceType, 'livraison');
+  assert.equal(parsedColis.isTaxi, false);
+
+  assert.equal(getOrderStatusLabel('recuperation_effectuee', 'livraison'), 'Colis ramassé');
+  assert.equal(getOrderStatusLabel('recuperation_effectuee', 'transport_taxi'), 'Passager à bord');
+  assert.equal(getOrderStatusLabel('livree', 'transport_taxi'), 'Course Taxi terminée');
+});
