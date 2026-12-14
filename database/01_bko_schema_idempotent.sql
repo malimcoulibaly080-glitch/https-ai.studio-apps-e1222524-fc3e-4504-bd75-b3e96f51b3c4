@@ -185,7 +185,7 @@ CREATE TABLE IF NOT EXISTS public.couriers (
     quartier TEXT NOT NULL,
     vehicle_type TEXT NOT NULL DEFAULT 'moto' CHECK (vehicle_type IN ('moto', 'tricycle', 'voiture', 'camionnette')),
     vehicle_plate TEXT NOT NULL,
-    driver_license_number TEXT NOT NULL,
+    driver_license_number TEXT DEFAULT '',
     status TEXT NOT NULL DEFAULT 'en_attente' CHECK (status IN ('en_attente', 'approuve', 'rejete', 'suspendu')),
     is_active BOOLEAN NOT NULL DEFAULT true,
     id_document_name TEXT,

@@ -43,6 +43,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Smartphone,
+  Download,
 } from 'lucide-react';
 import { AuditLogEntry, ClientProfile, CourierProfile, ExpenseCategory, OrderServiceType } from '../../types';
 
@@ -131,6 +132,7 @@ export const AdminPortal: React.FC = () => {
 
   const [orderFilter, setOrderFilter] = useState<string>('all');
   const [orderServiceFilter, setOrderServiceFilter] = useState<'all' | OrderServiceType>('all');
+  const [zipDownloading, setZipDownloading] = useState(false);
   const [courierStatusFilter, setCourierStatusFilter] = useState<string>('all');
   const [courierSearchQuery, setCourierSearchQuery] = useState('');
   const [applicationFilter, setApplicationFilter] = useState<'pending_all' | 'en_attente' | 'info_requise' | 'rejete'>('pending_all');
@@ -567,6 +569,49 @@ export const AdminPortal: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
+  const handleDownloadProjectZip = async () => {
+    if (!isPrimaryAdmin || zipDownloading) return;
+    setZipDownloading(true);
+    setCourierActionFeedback(null);
+    try {
+      const token = await getAuthToken();
+      if (!token) {
+        setCourierActionFeedback({
+          type: 'error',
+          text: 'Session administrateur expirée. Veuillez vous reconnecter.',
+        });
+        return;
+      }
+      const res = await apiFetch('/api/admin/export-project-zip', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        setCourierActionFeedback({
+          type: 'error',
+          text: err.error || 'Téléchargement ZIP refusé.',
+        });
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.setAttribute('download', `bko-livraison-complet-${new Date().toISOString().split('T')[0]}.zip`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    } catch {
+      setCourierActionFeedback({
+        type: 'error',
+        text: 'Erreur réseau lors de la création du fichier ZIP.',
+      });
+    } finally {
+      setZipDownloading(false);
+    }
+  };
+
   const handleCreateExpense = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!expTitle || expAmount <= 0) return;
@@ -772,6 +817,17 @@ export const AdminPortal: React.FC = () => {
             >
               <RefreshCw className="w-3.5 h-3.5 text-[#FF4D00]" /> Actualiser
             </button>
+            {isPrimaryAdmin && (
+              <button
+                type="button"
+                onClick={() => void handleDownloadProjectZip()}
+                disabled={zipDownloading}
+                className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 bg-zinc-900 hover:bg-zinc-800 disabled:opacity-60 text-white text-xs font-bold rounded-xl border border-zinc-700 transition active:scale-[0.98]"
+              >
+                <Download className="w-3.5 h-3.5 text-emerald-400" />
+                {zipDownloading ? 'Création ZIP...' : 'Télécharger ZIP'}
+              </button>
+            )}
             <button
               type="button"
               onClick={handleExportCSV}
@@ -973,7 +1029,7 @@ export const AdminPortal: React.FC = () => {
                       {pendingCouriers.length} demande(s) d&apos;inscription livreur à traiter
                     </h4>
                     <p className="text-xs text-zinc-600 mt-0.5">
-                      Consultez la pièce d&apos;identité, le permis, le véhicule et validez ou demandez un complément.
+                      Consultez la pièce d&apos;identité, le véhicule et validez ou demandez un complément.
                     </p>
                   </div>
                 </div>
@@ -1458,10 +1514,13 @@ export const AdminPortal: React.FC = () => {
                           <span className="text-zinc-500">Immatriculation :</span>{' '}
                           <strong className="font-mono text-[#FF4D00]">{c.vehicle_plate}</strong>
                         </p>
-                        <p>
-                          <span className="text-zinc-500">Permis de conduire :</span>{' '}
-                          <strong className="font-mono text-zinc-950">{c.driver_license_number}</strong>
-                        </p>
+                        {c.driver_license_number &&
+                          !['N/A', 'NON_REQUIS'].includes(c.driver_license_number) && (
+                            <p>
+                              <span className="text-zinc-500">Permis de conduire :</span>{' '}
+                              <strong className="font-mono text-zinc-950">{c.driver_license_number}</strong>
+                            </p>
+                          )}
                         <p>
                           <span className="text-zinc-500">Pièce d’identité :</span>{' '}
                           <strong className="font-mono text-zinc-950">
@@ -1503,7 +1562,7 @@ export const AdminPortal: React.FC = () => {
                           ) : (
                             <span className="text-[11px] text-zinc-400">Pièce ID non jointe</span>
                           )}
-                          {c.driver_license_url ? (
+                          {c.driver_license_url && (
                             <button
                               type="button"
                               onClick={() =>
@@ -1513,8 +1572,6 @@ export const AdminPortal: React.FC = () => {
                             >
                               <FileCheck className="w-3.5 h-3.5" /> Permis / Justificatif
                             </button>
-                          ) : (
-                            <span className="text-[11px] text-zinc-400">Permis non joint</span>
                           )}
                         </div>
                       </div>
@@ -1550,7 +1607,7 @@ export const AdminPortal: React.FC = () => {
 
                         <input
                           type="text"
-                          placeholder="Informations manquantes à demander (ex: Merci de joindre la photo du permis)"
+                          placeholder="Informations manquantes à demander (ex: Merci de joindre la photo de votre pièce d’identité)"
                           value={infoRequestsText[c.id] || ''}
                           onChange={(e) =>
                             setInfoRequestsText((prev) => ({ ...prev, [c.id]: e.target.value }))
@@ -1761,8 +1818,15 @@ export const AdminPortal: React.FC = () => {
                               <strong className="font-mono text-[#FF4D00]">{c.vehicle_plate}</strong>
                             </p>
                             <p>
-                              Zone : <strong className="text-zinc-950">{c.commune} ({c.quartier})</strong> · Permis :{' '}
-                              <strong className="font-mono text-zinc-950">{c.driver_license_number}</strong>
+                              Zone : <strong className="text-zinc-950">{c.commune} ({c.quartier})</strong>
+                              {c.driver_license_number &&
+                                !['N/A', 'NON_REQUIS'].includes(c.driver_license_number) && (
+                                  <>
+                                    {' '}
+                                    · Permis :{' '}
+                                    <strong className="font-mono text-zinc-950">{c.driver_license_number}</strong>
+                                  </>
+                                )}
                             </p>
                             <p>
                               Courses clôturées :{' '}

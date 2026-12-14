@@ -346,7 +346,7 @@ export const CourierPortal: React.FC = () => {
               </div>
             ) : (
               <p className="text-xs sm:text-sm text-zinc-300 leading-relaxed max-w-md mx-auto">
-                Bienvenue chez <strong className="text-white">BKO-Livraison</strong>. Vos documents d&apos;identité, permis de conduire et informations de véhicule sont vérifiés par l&apos;administrateur avant l&apos;activation de vos accès missions.
+                Bienvenue chez <strong className="text-white">BKO-Livraison</strong>. Votre pièce d&apos;identité et vos informations de véhicule sont vérifiées par l&apos;administrateur avant l&apos;activation de vos accès missions.
               </p>
             )}
           </div>
@@ -369,9 +369,13 @@ export const CourierPortal: React.FC = () => {
                 <p>
                   Immatriculation : <strong className="text-zinc-950 font-mono">{activeCourier?.vehicle_plate || 'N/A'}</strong>
                 </p>
-                <p>
-                  Permis N° : <strong className="text-zinc-950 font-mono">{activeCourier?.driver_license_number || 'N/A'}</strong>
-                </p>
+                {activeCourier?.driver_license_number &&
+                  !['N/A', 'NON_REQUIS'].includes(activeCourier.driver_license_number) && (
+                    <p>
+                      Permis N° :{' '}
+                      <strong className="text-zinc-950 font-mono">{activeCourier.driver_license_number}</strong>
+                    </p>
+                  )}
                 <p>
                   Pièce ID :{' '}
                   <strong className="text-zinc-950 font-mono">

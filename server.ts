@@ -102,6 +102,7 @@ import {
   type CourierWalletEvent,
   type WalletPolicyConfig,
 } from './src/lib/commission.ts';
+import { buildZipBuffer, collectProjectZipEntries } from './src/lib/zipArchive.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -702,7 +703,7 @@ interface ServerCourier {
   last_location_at?: string;
   vehicle_type: string;
   vehicle_plate: string;
-  driver_license_number: string;
+  driver_license_number?: string;
   id_document_type?: string;
   id_document_number?: string;
   id_document_name?: string;
@@ -3098,12 +3099,11 @@ app.post('/api/auth/register-courier', async (req: Request, res: Response) => {
     !sanitizeText(fullName) ||
     !validateMaliPhone(phone) ||
     (normalizedEmail && !validateEmail(normalizedEmail)) ||
-    !sanitizeText(vehiclePlate) ||
-    !sanitizeText(driverLicenseNumber)
+    !sanitizeText(vehiclePlate)
   ) {
     res.status(400).json({
       success: false,
-      error: 'Nom complet, téléphone valide, immatriculation et permis de conduire obligatoires.',
+      error: 'Nom complet, téléphone valide et immatriculation obligatoires.',
     });
     return;
   }
@@ -3173,11 +3173,11 @@ app.post('/api/auth/register-courier', async (req: Request, res: Response) => {
     quartier: sanitizeText(quartier) || 'Hamdallaye',
     vehicle_type: sanitizeText(vehicleType) || 'moto',
     vehicle_plate: sanitizeText(vehiclePlate, 40).toUpperCase(),
-    driver_license_number: sanitizeText(driverLicenseNumber, 60).toUpperCase(),
+    driver_license_number: sanitizeText(driverLicenseNumber, 60).toUpperCase() || undefined,
     id_document_type: sanitizeText(idDocumentType, 40) || 'NINA / CNI',
     id_document_number: sanitizeText(idDocumentNumber, 60),
     id_document_name: sanitizeText(idDocumentName, 120),
-    driver_license_file_name: sanitizeText(driverLicenseFileName, 120),
+    driver_license_file_name: sanitizeText(driverLicenseFileName, 120) || undefined,
     profile_photo_url: sanitizeCourierProfilePhoto(profilePhotoUrl, userId) || undefined,
     status: 'en_attente',
     is_active: false,
@@ -3270,7 +3270,7 @@ app.post('/api/auth/register-courier-application', async (req: Request, res: Res
   const targetUserId = authCheck.user.id;
   const normalizedEmail = typeof email === 'string' && email.trim() ? email.trim().toLowerCase() : authCheck.user.email || '';
 
-  if (!targetUserId || !fullName || !validateMaliPhone(phone) || !vehiclePlate || !driverLicenseNumber) {
+  if (!targetUserId || !fullName || !validateMaliPhone(phone) || !vehiclePlate) {
     res.status(400).json({ success: false, error: 'Informations de candidature incomplètes ou téléphone invalide.' });
     return;
   }
@@ -3372,7 +3372,7 @@ app.post('/api/auth/register-courier-application', async (req: Request, res: Res
       quartier: sanitizeText(quartier) || 'Hamdallaye ACI 2000',
       vehicle_type: ['moto', 'tricycle', 'voiture', 'camionnette'].includes(vehicleType) ? vehicleType : 'moto',
       vehicle_plate: sanitizeText(vehiclePlate, 40).toUpperCase(),
-      driver_license_number: sanitizeText(driverLicenseNumber, 60).toUpperCase(),
+      driver_license_number: sanitizeText(driverLicenseNumber, 60).toUpperCase() || '',
       id_document_type: sanitizeText(idDocumentType, 40) || 'NINA',
       id_document_number: sanitizeText(idDocumentNumber, 60).toUpperCase(),
       id_document_url: safeIdDoc,
@@ -3743,12 +3743,11 @@ app.post('/api/auth/supabase-register-courier', async (req: Request, res: Respon
     !sanitizeText(fullName) ||
     !validateMaliPhone(phone) ||
     (normalizedEmail && !validateEmail(normalizedEmail)) ||
-    !sanitizeText(vehiclePlate) ||
-    !sanitizeText(driverLicenseNumber)
+    !sanitizeText(vehiclePlate)
   ) {
     res.status(400).json({
       success: false,
-      error: 'Nom complet, téléphone valide, immatriculation et permis de conduire obligatoires.',
+      error: 'Nom complet, téléphone valide et immatriculation obligatoires.',
     });
     return;
   }
@@ -3883,7 +3882,7 @@ app.post('/api/auth/supabase-register-courier', async (req: Request, res: Respon
       quartier: sanitizeText(quartier) || 'Hamdallaye ACI 2000',
       vehicle_type: ['moto', 'tricycle', 'voiture', 'camionnette'].includes(vehicleType) ? vehicleType : 'moto',
       vehicle_plate: sanitizeText(vehiclePlate, 40).toUpperCase(),
-      driver_license_number: sanitizeText(driverLicenseNumber, 60).toUpperCase(),
+      driver_license_number: sanitizeText(driverLicenseNumber, 60).toUpperCase() || '',
       id_document_type: sanitizeText(idDocumentType, 40) || 'NINA',
       id_document_number: sanitizeText(idDocumentNumber, 60).toUpperCase(),
       id_document_url:
@@ -9105,6 +9104,65 @@ app.get('/api/admin/db/export-csv', async (req: Request, res: Response) => {
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="bko-${table}-${new Date().toISOString().slice(0, 10)}.csv"`);
   res.status(200).send(csvLines.join('\n'));
+});
+
+app.get('/api/admin/export-project-zip', async (req: Request, res: Response) => {
+  const authCheck = await authenticateRequest(req);
+  if (!authCheck.user) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+  if (authCheck.user.role !== 'admin') {
+    res.status(403).json({
+      success: false,
+      error: 'Accès refusé (403) : téléchargement réservé à l’administrateur principal.',
+    });
+    return;
+  }
+
+  try {
+    const entries = collectProjectZipEntries(__dirname);
+    const zipBuffer = buildZipBuffer(entries);
+    const dateStamp = new Date().toISOString().slice(0, 10);
+
+    recordServerAudit({
+      user_id: authCheck.user.id,
+      user_email: authCheck.user.email,
+      user_role: authCheck.user.role,
+      action: 'PROJECT_ZIP_EXPORTED',
+      entity_type: 'system',
+      details: `Export ZIP complet BKO-Livraison (${entries.length} fichiers, ${zipBuffer.length} octets, secrets exclus)`,
+    });
+
+    if (authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin()) {
+      try {
+        const supabaseAdmin = createAdminClient();
+        await supabaseAdmin.from('audit_logs').insert([
+          {
+            user_id: authCheck.user.id,
+            user_email: authCheck.user.email,
+            user_role: authCheck.user.role,
+            action: 'PROJECT_ZIP_EXPORTED',
+            entity_type: 'system',
+            details: `Export ZIP complet BKO-Livraison (${entries.length} fichiers)`,
+          },
+        ]);
+      } catch {
+        // non-blocking audit log
+      }
+    }
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="bko-livraison-complet-${dateStamp}.zip"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).send(zipBuffer);
+  } catch (err: any) {
+    console.error('[BKO-Livraison] Erreur génération archive ZIP:', err);
+    res.status(500).json({
+      success: false,
+      error: 'Impossible de générer l’archive ZIP complète pour le moment.',
+    });
+  }
 });
 
 // -----------------------------------------------------------------------------

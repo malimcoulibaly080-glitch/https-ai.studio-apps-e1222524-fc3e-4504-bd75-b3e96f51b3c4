@@ -35,7 +35,7 @@ export interface CourierSignUpInput {
   quartier: string;
   vehicleType: 'moto' | 'tricycle' | 'voiture' | 'camionnette';
   vehiclePlate: string;
-  driverLicenseNumber: string;
+  driverLicenseNumber?: string;
   idDocumentType: 'NINA' | 'Carte Biométrique' | 'Passeport' | 'Permis';
   idDocumentNumber: string;
   profilePhotoDataUrl?: string;
@@ -1121,8 +1121,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAuthError(null);
     const normalizedEmail = (data.email || '').trim().toLowerCase();
 
-    if (!data.fullName.trim() || !data.vehiclePlate.trim() || !data.driverLicenseNumber.trim()) {
-      return { success: false, error: 'Nom, immatriculation et numéro de permis sont obligatoires.' };
+    if (!data.fullName.trim() || !data.vehiclePlate.trim()) {
+      return { success: false, error: 'Nom et immatriculation sont obligatoires.' };
     }
     if (!validateMaliPhone(data.phone)) {
       return { success: false, error: 'Numéro de téléphone malien valide requis.' };
@@ -1173,11 +1173,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           quartier: data.quartier,
           vehicleType: data.vehicleType,
           vehiclePlate: data.vehiclePlate.trim().toUpperCase(),
-          driverLicenseNumber: data.driverLicenseNumber.trim().toUpperCase(),
+          ...(data.driverLicenseNumber?.trim()
+            ? { driverLicenseNumber: data.driverLicenseNumber.trim().toUpperCase() }
+            : {}),
           idDocumentType: data.idDocumentType,
           idDocumentNumber: data.idDocumentNumber.trim().toUpperCase(),
           idDocumentUrl: uploadedIdUrl,
-          driverLicenseUrl: uploadedLicenseUrl,
+          ...(uploadedLicenseUrl ? { driverLicenseUrl: uploadedLicenseUrl } : {}),
           profilePhotoUrl: uploadedPhotoUrl,
         }),
       });
@@ -1354,11 +1356,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             quartier: data.quartier,
             vehicleType: data.vehicleType,
             vehiclePlate: data.vehiclePlate.trim().toUpperCase(),
-            driverLicenseNumber: data.driverLicenseNumber.trim().toUpperCase(),
+            ...(data.driverLicenseNumber?.trim()
+              ? { driverLicenseNumber: data.driverLicenseNumber.trim().toUpperCase() }
+              : {}),
             idDocumentType: data.idDocumentType,
             idDocumentNumber: data.idDocumentNumber.trim().toUpperCase(),
             idDocumentName: uploadedIdUrl,
-            driverLicenseFileName: uploadedLicenseUrl,
+            ...(uploadedLicenseUrl ? { driverLicenseFileName: uploadedLicenseUrl } : {}),
             profilePhotoUrl: uploadedPhotoUrl,
           }),
         });
@@ -1402,11 +1406,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       quartier: data.quartier,
       vehicle_type: data.vehicleType,
       vehicle_plate: data.vehiclePlate.trim().toUpperCase(),
-      driver_license_number: data.driverLicenseNumber.trim().toUpperCase(),
+      ...(data.driverLicenseNumber?.trim()
+        ? { driver_license_number: data.driverLicenseNumber.trim().toUpperCase() }
+        : {}),
       id_document_type: data.idDocumentType,
       id_document_number: data.idDocumentNumber.trim().toUpperCase(),
       id_document_url: uploadedIdUrl,
-      driver_license_url: uploadedLicenseUrl,
+      ...(uploadedLicenseUrl ? { driver_license_url: uploadedLicenseUrl } : {}),
       profile_photo_url: uploadedPhotoUrl,
       status: 'en_attente',
       is_active: false, // Obligatoire jusqu'à validation par l'admin

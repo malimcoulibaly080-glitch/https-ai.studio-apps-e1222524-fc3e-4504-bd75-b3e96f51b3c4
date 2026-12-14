@@ -66,7 +66,7 @@ export interface CourierProfile {
   quartier: string;
   vehicle_type: VehicleType;
   vehicle_plate: string; // Immatriculation
-  driver_license_number: string;
+  driver_license_number?: string;
   status: CourierStatus; // 'en_attente' | 'approuve' | 'rejete' | 'suspendu' | 'info_requise'
   is_active?: boolean;
   id_document_name?: string;

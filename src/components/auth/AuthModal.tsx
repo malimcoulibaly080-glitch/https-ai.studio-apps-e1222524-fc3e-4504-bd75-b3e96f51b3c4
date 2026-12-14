@@ -66,13 +66,11 @@ export const AuthFormContent: React.FC<AuthFormProps> = ({
   // Courier-specific states
   const [vehicleType, setVehicleType] = useState<'moto' | 'tricycle' | 'voiture' | 'camionnette'>('moto');
   const [vehiclePlate, setVehiclePlate] = useState('');
-  const [driverLicenseNumber, setDriverLicenseNumber] = useState('');
   const [idDocumentType, setIdDocumentType] = useState<'NINA' | 'Carte Biométrique' | 'Passeport' | 'Permis'>('NINA');
   const [idDocumentNumber, setIdDocumentNumber] = useState('');
   const [profilePhotoDataUrl, setProfilePhotoDataUrl] = useState<string | undefined>(undefined);
   const [profilePhotoFile, setProfilePhotoFile] = useState<File | null>(null);
   const [idDocumentFile, setIdDocumentFile] = useState<File | null>(null);
-  const [driverLicenseFile, setDriverLicenseFile] = useState<File | null>(null);
 
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -147,8 +145,8 @@ export const AuthFormContent: React.FC<AuthFormProps> = ({
           setErrorMsg(res.error || 'Impossible de créer le compte client.');
         }
       } else if (mode === 'signup_courier') {
-        if (!fullName.trim() || !vehiclePlate.trim() || !driverLicenseNumber.trim() || !idDocumentNumber.trim()) {
-          setErrorMsg('Veuillez renseigner tous les champs obligatoires (véhicule, permis et pièce d’identité).');
+        if (!fullName.trim() || !vehiclePlate.trim() || !idDocumentNumber.trim()) {
+          setErrorMsg('Veuillez renseigner tous les champs obligatoires (véhicule et pièce d’identité).');
           return;
         }
         const res = await signUpCourier({
@@ -160,15 +158,12 @@ export const AuthFormContent: React.FC<AuthFormProps> = ({
           quartier,
           vehicleType,
           vehiclePlate,
-          driverLicenseNumber,
           idDocumentType,
           idDocumentNumber,
           profilePhotoDataUrl,
           profilePhotoFile,
           idDocumentFile,
-          driverLicenseFile,
           idDocumentFileName: idDocumentFile?.name,
-          driverLicenseFileName: driverLicenseFile?.name,
         });
         if (res.success) {
           onSuccess?.();
@@ -633,28 +628,13 @@ export const AuthFormContent: React.FC<AuthFormProps> = ({
               </div>
             </div>
 
-            <div>
-              <label htmlFor="bko-courier-license" className="text-slate-400 font-medium block mb-1">
-                Numéro Permis de Conduire *
-              </label>
-              <input
-                id="bko-courier-license"
-                type="text"
-                required
-                placeholder="Ex: PC-BKO-2024-8841"
-                value={driverLicenseNumber}
-                onChange={(e) => setDriverLicenseNumber(e.target.value)}
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-white text-xs outline-hidden focus:border-orange-500 font-mono uppercase"
-              />
-            </div>
-
             {/* Documents & Photo de profil (Storage sécurisé) */}
             <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-2.5">
               <div className="text-[11px] font-semibold text-slate-300 flex items-center gap-1.5">
                 <Camera className="w-3.5 h-3.5 text-orange-400" /> Pièces justificatives &amp; Photo de profil
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <label className="flex flex-col items-center justify-center p-2 bg-slate-900 border border-slate-800 hover:border-orange-500/50 rounded-lg cursor-pointer text-center transition">
                   {profilePhotoDataUrl ? (
                     <img
@@ -689,23 +669,6 @@ export const AuthFormContent: React.FC<AuthFormProps> = ({
                     type="file"
                     accept="image/*,.pdf"
                     onChange={(e) => setIdDocumentFile(e.target.files?.[0] || null)}
-                    className="hidden"
-                  />
-                </label>
-
-                <label className="flex flex-col items-center justify-center p-2 bg-slate-900 border border-slate-800 hover:border-orange-500/50 rounded-lg cursor-pointer text-center transition">
-                  {driverLicenseFile ? (
-                    <FileCheck className="w-4 h-4 text-emerald-400 mb-1" />
-                  ) : (
-                    <Upload className="w-4 h-4 text-slate-400 mb-1" />
-                  )}
-                  <span className="text-[10px] text-slate-300 font-medium truncate max-w-full">
-                    {driverLicenseFile ? driverLicenseFile.name : 'Scan Permis'}
-                  </span>
-                  <input
-                    type="file"
-                    accept="image/*,.pdf"
-                    onChange={(e) => setDriverLicenseFile(e.target.files?.[0] || null)}
                     className="hidden"
                   />
                 </label>

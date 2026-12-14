@@ -26,6 +26,11 @@ import {
   validateTelemetrySample,
   shouldRecomputeRoute,
 } from './geolocation';
+import {
+  shouldIncludeInProjectZip,
+  buildZipBuffer,
+  collectProjectZipEntries,
+} from './zipArchive';
 
 test('formatFCFA formats amounts cleanly with Mali currency symbol', () => {
   assert.match(formatFCFA(1500), /1.*500 FCFA/);
@@ -1356,4 +1361,34 @@ test('Taxi passenger pricing & service parser support moto, tricycle, voiture an
   assert.equal(getOrderStatusLabel('recuperation_effectuee', 'livraison'), 'Colis ramassé');
   assert.equal(getOrderStatusLabel('recuperation_effectuee', 'transport_taxi'), 'Passager à bord');
   assert.equal(getOrderStatusLabel('livree', 'transport_taxi'), 'Course Taxi terminée');
+});
+
+test('Project ZIP archive generator excludes all secrets/caches and writes valid PKZIP bytes', () => {
+  assert.equal(shouldIncludeInProjectZip('.env'), false);
+  assert.equal(shouldIncludeInProjectZip('.env.local'), false);
+  assert.equal(shouldIncludeInProjectZip('.env.production'), false);
+  assert.equal(shouldIncludeInProjectZip('.env.example'), true);
+  assert.equal(shouldIncludeInProjectZip('node_modules/express/index.js'), false);
+  assert.equal(shouldIncludeInProjectZip('.git/config'), false);
+  assert.equal(shouldIncludeInProjectZip('android/app/release.keystore'), false);
+  assert.equal(shouldIncludeInProjectZip('public/assets/aistudio/IMG_3034.png'), false);
+  assert.equal(shouldIncludeInProjectZip('package.json'), true);
+  assert.equal(shouldIncludeInProjectZip('server.ts'), true);
+  assert.equal(shouldIncludeInProjectZip('database/13_taxi_transport_service.sql'), true);
+
+  const zipBuf = buildZipBuffer([
+    { name: 'bko-livraison/hello.txt', data: Buffer.from('Bonjour Bamako !', 'utf8') },
+    { name: 'bko-livraison/empty.txt', data: Buffer.alloc(0) },
+  ]);
+  // PKZIP local file header signature (PK\x03\x04) & EOCD signature (PK\x05\x06)
+  assert.equal(zipBuf.readUInt32LE(0), 0x04034b50);
+  assert.equal(zipBuf.readUInt32LE(zipBuf.length - 22), 0x06054b50);
+  assert.ok(zipBuf.includes(Buffer.from('bko-livraison/hello.txt', 'utf8')));
+
+  const entries = collectProjectZipEntries(process.cwd());
+  const names = entries.map((e) => e.name);
+  assert.ok(names.includes('bko-livraison/package.json'));
+  assert.ok(names.includes('bko-livraison/server.ts'));
+  assert.ok(names.includes('bko-livraison/database/13_taxi_transport_service.sql'));
+  assert.equal(names.some((n) => n.endsWith('/.env') || n.includes('node_modules')), false);
 });

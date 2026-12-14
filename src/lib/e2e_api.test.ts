@@ -282,7 +282,6 @@ test('E2E HTTP Lifecycle & Security Hardening Tests (Auth, RBAC, RLS isolation, 
       quartier: 'Lafiabougou',
       vehicleType: 'moto',
       vehiclePlate: 'ML-4012-AB',
-      driverLicenseNumber: 'PC-BKO-2026-101',
     });
     assert.equal(blockedCourierWeakPwd.status, 400);
     assert.equal(blockedCourierWeakPwd.data.error_code, 'WEAK_PASSWORD');
@@ -295,12 +294,12 @@ test('E2E HTTP Lifecycle & Security Hardening Tests (Auth, RBAC, RLS isolation, 
       quartier: 'Lafiabougou',
       vehicleType: 'moto',
       vehiclePlate: 'ML-4012-AB',
-      driverLicenseNumber: 'PC-BKO-2026-101',
       idDocumentType: 'NINA',
       idDocumentNumber: 'NINA-1990-001',
     });
     assert.equal(c1Reg.status, 201);
     assert.equal(c1Reg.data.courier.status, 'en_attente');
+    assert.equal(c1Reg.data.courier.driver_license_number ?? undefined, undefined);
     const courier1Id = c1Reg.data.courier.id;
     const c1Token = c1Reg.data.token as string;
 
@@ -313,7 +312,6 @@ test('E2E HTTP Lifecycle & Security Hardening Tests (Auth, RBAC, RLS isolation, 
       quartier: 'Badalabougou',
       vehicleType: 'moto',
       vehiclePlate: 'ML-9900-CD',
-      driverLicenseNumber: 'PC-BKO-2026-202',
       idDocumentType: 'NINA',
       idDocumentNumber: 'NINA-1992-002',
     });
@@ -987,7 +985,6 @@ test('E2E HTTP Lifecycle & Security Hardening Tests (Auth, RBAC, RLS isolation, 
       quartier: 'Korofina',
       vehicleType: 'moto',
       vehiclePlate: 'ML-XSS-01',
-      driverLicenseNumber: 'PC-XSS-01',
       idDocumentType: 'NINA',
       idDocumentNumber: 'NINA-XSS-01',
       profilePhotoUrl: svgPayload,
@@ -1663,6 +1660,32 @@ test('E2E HTTP Lifecycle & Security Hardening Tests (Auth, RBAC, RLS isolation, 
     assert.equal(taxiOtpRes.data.order.status, 'livree');
     // 80% of 2750 FCFA = 2200 FCFA
     assert.equal(taxiOtpRes.data.courierEarningsFcfa, 2200);
+
+    // 28. Export ZIP complet réservé à l'administrateur (401 anonyme, 403 client/livreur, 200 PKZIP valide sans .env)
+    const anonZipRes = await fetch(`${baseUrl}/api/admin/export-project-zip`);
+    assert.equal(anonZipRes.status, 401);
+
+    const cliZipRes = await fetch(`${baseUrl}/api/admin/export-project-zip`, {
+      headers: { Authorization: `Bearer ${clientToken}` },
+    });
+    assert.equal(cliZipRes.status, 403);
+
+    const courZipRes = await fetch(`${baseUrl}/api/admin/export-project-zip`, {
+      headers: { Authorization: `Bearer ${c1Token}` },
+    });
+    assert.equal(courZipRes.status, 403);
+
+    const adminZipRes = await fetch(`${baseUrl}/api/admin/export-project-zip`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(adminZipRes.status, 200);
+    assert.match(adminZipRes.headers.get('content-type') || '', /application\/zip/);
+    const zipBytes = Buffer.from(await adminZipRes.arrayBuffer());
+    assert.equal(zipBytes.readUInt32LE(0), 0x04034b50);
+    assert.ok(zipBytes.includes(Buffer.from('bko-livraison/package.json', 'utf8')));
+    assert.ok(zipBytes.includes(Buffer.from('bko-livraison/database/13_taxi_transport_service.sql', 'utf8')));
+    assert.equal(zipBytes.includes(Buffer.from('bko-livraison/.env\0', 'utf8')), false);
+    assert.equal(zipBytes.includes(Buffer.from('sb_secret_', 'utf8')), false);
   } finally {
     if (prevSmsWebhookUrl === undefined) {
       delete process.env.SMS_WEBHOOK_URL;
