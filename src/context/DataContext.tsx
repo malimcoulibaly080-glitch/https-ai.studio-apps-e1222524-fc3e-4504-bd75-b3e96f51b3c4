@@ -1130,7 +1130,10 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const acceptMission = async (orderId: string, courierId: string): Promise<{ success: boolean; message: string }> => {
     const token = await getAuthToken();
     if (!token) {
-      return { success: false, message: 'Authentification requise.' };
+      return {
+        success: false,
+        message: 'Votre session a expiré ou a été déconnectée. Veuillez vous reconnecter.',
+      };
     }
 
     const courier = couriers.find((c) => c.id === courierId) || userCourierProfile;
@@ -1142,21 +1145,34 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     try {
-      const response = await apiFetch('/api/orders/accept-mission', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ orderId, courierId: courier.id }),
-      });
+      const sendAccept = (authToken: string) =>
+        apiFetch('/api/orders/accept-mission', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({ orderId, courierId: courier.id }),
+        });
 
-      const resData = await response.json();
+      let response = await sendAccept(token);
+      if (response.status === 401) {
+        const refreshedToken = await getAuthToken();
+        if (refreshedToken && refreshedToken !== token) {
+          response = await sendAccept(refreshedToken);
+        }
+      }
+
+      const resData = await response.json().catch(() => ({}));
       if (!response.ok || !resData.success) {
         await refreshFromSupabase();
+        const fallbackMsg =
+          response.status === 401
+            ? 'Session expirée ou déconnectée. Veuillez vous reconnecter.'
+            : 'Impossible d’accepter cette mission (déjà attribuée).';
         return {
           success: false,
-          message: resData.message || 'Impossible d’accepter cette mission (déjà attribuée).',
+          message: resData.message || resData.error || fallbackMsg,
         };
       }
 
@@ -1193,7 +1209,10 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   ): Promise<{ success: boolean; message: string }> => {
     const token = await getAuthToken();
     if (!token) {
-      return { success: false, message: 'Authentification requise.' };
+      return {
+        success: false,
+        message: 'Votre session a expiré ou a été déconnectée. Veuillez vous reconnecter.',
+      };
     }
 
     const cleanedInput = otpCode.trim();
@@ -1205,24 +1224,38 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     try {
-      const response = await apiFetch('/api/orders/confirm-delivery-otp', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          orderId,
-          courierId,
-          otpCode: cleanedInput,
-        }),
-      });
+      const sendOtp = (authToken: string) =>
+        apiFetch('/api/orders/confirm-delivery-otp', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({
+            orderId,
+            courierId,
+            otpCode: cleanedInput,
+          }),
+        });
 
-      const resData = await response.json();
+      let response = await sendOtp(token);
+      if (response.status === 401) {
+        const refreshedToken = await getAuthToken();
+        if (refreshedToken && refreshedToken !== token) {
+          response = await sendOtp(refreshedToken);
+        }
+      }
+
+      const resData = await response.json().catch(() => ({}));
       if (!response.ok || !resData.success) {
         return {
           success: false,
-          message: resData.message || 'Code OTP invalide.',
+          message:
+            resData.message ||
+            resData.error ||
+            (response.status === 401
+              ? 'Session expirée ou déconnectée. Veuillez vous reconnecter.'
+              : 'Code OTP invalide.'),
         };
       }
 

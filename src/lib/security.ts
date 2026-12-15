@@ -202,6 +202,75 @@ export function parseJwtClaimsUnsafe(token: string | undefined | null): Record<s
   }
 }
 
+export function parseBkoSessionTokenClaimsUnsafe(
+  token: string | undefined | null
+): { sub: string; role?: string; exp: number } | null {
+  if (!token || typeof token !== 'string' || !token.startsWith('bko.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64.padEnd(b64.length + ((4 - (b64.length % 4)) % 4), '=');
+    const json =
+      typeof atob === 'function'
+        ? atob(padded)
+        : Buffer.from(padded, 'base64').toString('utf8');
+    const parsed = JSON.parse(json);
+    if (!parsed || typeof parsed !== 'object' || !parsed.sub || typeof parsed.exp !== 'number') {
+      return null;
+    }
+    return {
+      sub: String(parsed.sub),
+      role: typeof parsed.role === 'string' ? parsed.role : undefined,
+      exp: parsed.exp,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function inspectClientAuthToken(
+  token: string | undefined | null,
+  expectedUserId?: string | null,
+  nowMs = Date.now(),
+  leewayMs = 5000
+): { usable: boolean; expired: boolean; userMismatch: boolean; tokenSub: string | null } {
+  if (!token || typeof token !== 'string' || !token.trim()) {
+    return { usable: false, expired: false, userMismatch: false, tokenSub: null };
+  }
+  const trimmed = token.trim();
+
+  if (trimmed.startsWith('bko.')) {
+    const bkoClaims = parseBkoSessionTokenClaimsUnsafe(trimmed);
+    if (!bkoClaims) {
+      return { usable: false, expired: true, userMismatch: false, tokenSub: null };
+    }
+    const expired = bkoClaims.exp <= nowMs + leewayMs;
+    const userMismatch = Boolean(expectedUserId && bkoClaims.sub !== expectedUserId);
+    return {
+      usable: !expired && !userMismatch,
+      expired,
+      userMismatch,
+      tokenSub: bkoClaims.sub,
+    };
+  }
+
+  const jwtClaims = parseJwtClaimsUnsafe(trimmed);
+  if (!jwtClaims) {
+    return { usable: false, expired: false, userMismatch: false, tokenSub: null };
+  }
+  const tokenSub = typeof jwtClaims.sub === 'string' ? jwtClaims.sub : null;
+  const expMs = typeof jwtClaims.exp === 'number' ? jwtClaims.exp * 1000 : null;
+  const expired = expMs !== null ? expMs <= nowMs + leewayMs : false;
+  const userMismatch = Boolean(expectedUserId && tokenSub && tokenSub !== expectedUserId);
+  return {
+    usable: !expired && !userMismatch,
+    expired,
+    userMismatch,
+    tokenSub,
+  };
+}
+
 export interface GoogleSessionCheckInput {
   role?: UserRole | string | null;
   appMetadata?: { provider?: string | null; providers?: string[] | null } | null;

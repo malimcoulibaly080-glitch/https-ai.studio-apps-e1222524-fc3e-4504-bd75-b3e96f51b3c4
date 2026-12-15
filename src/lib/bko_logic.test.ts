@@ -31,6 +31,10 @@ import {
   buildZipBuffer,
   collectProjectZipEntries,
 } from './zipArchive';
+import {
+  parseBkoSessionTokenClaimsUnsafe,
+  inspectClientAuthToken,
+} from './security';
 
 test('formatFCFA formats amounts cleanly with Mali currency symbol', () => {
   assert.match(formatFCFA(1500), /1.*500 FCFA/);
@@ -1541,4 +1545,48 @@ test('SOC Engine enforces 13 modules, redacts secrets, verifies transitions, and
   assert.match(csv, /Disponibilité observée \(%\),100/);
   assert.match(csv, /Google Maps Platform/);
 });
+
+test('inspectClientAuthToken detects expired tokens and cross-tab user mismatches for bko and JWT tokens', () => {
+  const nowMs = 1_750_000_000_000;
+  const bkoPayload = Buffer.from(
+    JSON.stringify({ sub: 'courier-1', role: 'livreur', exp: nowMs + 60_000 }),
+    'utf-8'
+  ).toString('base64url');
+  const bkoToken = `bko.${bkoPayload}.fakesig`;
+
+  const parsedBko = parseBkoSessionTokenClaimsUnsafe(bkoToken);
+  assert.equal(parsedBko?.sub, 'courier-1');
+  assert.equal(parsedBko?.role, 'livreur');
+
+  const okBko = inspectClientAuthToken(bkoToken, 'courier-1', nowMs);
+  assert.equal(okBko.usable, true);
+  assert.equal(okBko.expired, false);
+  assert.equal(okBko.userMismatch, false);
+
+  const mismatchBko = inspectClientAuthToken(bkoToken, 'courier-2', nowMs);
+  assert.equal(mismatchBko.usable, false);
+  assert.equal(mismatchBko.userMismatch, true);
+
+  const expiredBko = inspectClientAuthToken(bkoToken, 'courier-1', nowMs + 60_000);
+  assert.equal(expiredBko.usable, false);
+  assert.equal(expiredBko.expired, true);
+
+  // Supabase JWT (exp in seconds)
+  const jwtHeader = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' }), 'utf-8').toString('base64url');
+  const jwtPayload = Buffer.from(
+    JSON.stringify({ sub: 'admin-99', exp: Math.floor((nowMs + 120_000) / 1000) }),
+    'utf-8'
+  ).toString('base64url');
+  const jwtToken = `${jwtHeader}.${jwtPayload}.fakesig`;
+
+  const mismatchJwt = inspectClientAuthToken(jwtToken, 'courier-1', nowMs);
+  assert.equal(mismatchJwt.usable, false);
+  assert.equal(mismatchJwt.userMismatch, true);
+  assert.equal(mismatchJwt.tokenSub, 'admin-99');
+
+  const okJwt = inspectClientAuthToken(jwtToken, 'admin-99', nowMs);
+  assert.equal(okJwt.usable, true);
+  assert.equal(okJwt.expired, false);
+});
+
 

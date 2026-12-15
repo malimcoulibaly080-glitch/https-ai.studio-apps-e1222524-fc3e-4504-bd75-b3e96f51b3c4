@@ -104,9 +104,21 @@ export const CourierPortal: React.FC = () => {
   }, [getAuthToken]);
 
   React.useEffect(() => {
-    if (currentUser && canAccessSpace(currentUser.role, 'courier')) {
-      void fetchWalletSummary();
+    if (!currentUser || !canAccessSpace(currentUser.role, 'courier')) return;
+    void fetchWalletSummary();
+    const handleFocusRefresh = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void fetchWalletSummary();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleFocusRefresh);
     }
+    return () => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleFocusRefresh);
+      }
+    };
   }, [currentUser, fetchWalletSummary]);
 
   if (!currentUser || !canAccessSpace(currentUser.role, 'courier')) {
@@ -259,8 +271,10 @@ export const CourierPortal: React.FC = () => {
     if (result.success) {
       setActionMessage({ type: 'success', text: result.message });
       setActiveTab('active');
+      void fetchWalletSummary();
     } else {
       setActionMessage({ type: 'error', text: result.message });
+      void fetchWalletSummary();
     }
   };
 
