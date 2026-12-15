@@ -1157,7 +1157,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       let response = await sendAccept(token);
       if (response.status === 401) {
-        const refreshedToken = await getAuthToken();
+        const refreshedToken = await getAuthToken({ forceRefresh: true });
         if (refreshedToken && refreshedToken !== token) {
           response = await sendAccept(refreshedToken);
         }
@@ -1240,7 +1240,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       let response = await sendOtp(token);
       if (response.status === 401) {
-        const refreshedToken = await getAuthToken();
+        const refreshedToken = await getAuthToken({ forceRefresh: true });
         if (refreshedToken && refreshedToken !== token) {
           response = await sendOtp(refreshedToken);
         }

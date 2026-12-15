@@ -58,7 +58,7 @@ interface AuthContextType {
   userCourierProfile: CourierProfile | null;
   userClientProfile: ClientProfile | null;
 
-  getAuthToken: () => Promise<string | null>;
+  getAuthToken: (options?: { forceRefresh?: boolean }) => Promise<string | null>;
   setActiveSpace: (space: AppSpace) => void;
   setUserCourierProfile: React.Dispatch<React.SetStateAction<CourierProfile | null>>;
 
@@ -469,7 +469,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
 
         if ((data.mode === 'local' || data.mode === 'supabase_token') && data.token && data.profile) {
-          localStorage.setItem('BKO_SESSION_TOKEN', data.token);
+          lastVerifiedTokenRef.current = String(data.token);
+          try {
+            localStorage.setItem('BKO_SESSION_TOKEN', data.token);
+          } catch {
+            // Safari private / restricted storage fallback relies on lastVerifiedTokenRef
+          }
           if (data.mode === 'supabase_token') {
             setIsSupabaseAuth(true);
           }
@@ -489,10 +494,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     [hydrateUserFromSupabase]
   );
 
-  const getAuthToken = useCallback(async (): Promise<string | null> => {
+  const getAuthToken = useCallback(async (options?: { forceRefresh?: boolean }): Promise<string | null> => {
+    const forceRefresh = Boolean(options?.forceRefresh);
     const activeUser = currentUserRef.current;
     const expectedUserId = activeUser?.id || null;
     const supabase = getSupabase();
+
+    if (forceRefresh) {
+      lastVerifiedTokenRef.current = null;
+    }
 
     if (supabase) {
       try {
@@ -506,21 +516,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             setAuthError('Votre session a changé dans un autre onglet. Veuillez vous reconnecter.');
             return null;
           }
-          if (sbCheck.usable && !isSupabaseTokenExpiringSoon(session.expires_at, Date.now(), 60)) {
+          if (!forceRefresh && sbCheck.usable && !isSupabaseTokenExpiringSoon(session.expires_at, Date.now(), 60)) {
+            lastVerifiedTokenRef.current = session.access_token;
             return session.access_token;
           }
-          // Try refreshing expiring/expired Supabase session transparently
+          // Try refreshing expiring/expired or server-rejected Supabase session transparently
           const { data: refreshed } = await supabase.auth
             .refreshSession()
             .catch(() => ({ data: { session: null } }));
           if (refreshed?.session?.access_token) {
             const refCheck = inspectClientAuthToken(refreshed.session.access_token, expectedUserId);
-            if (refCheck.usable) {
+            if (refCheck.usable && (!forceRefresh || refreshed.session.access_token !== session.access_token)) {
               lastVerifiedTokenRef.current = refreshed.session.access_token;
               return refreshed.session.access_token;
             }
-          } else if (sbCheck.usable) {
+          } else if (!forceRefresh && sbCheck.usable) {
             // Refresh failed temporarily (e.g. offline blip), token itself isn't expired yet
+            lastVerifiedTokenRef.current = session.access_token;
             return session.access_token;
           }
         }
@@ -530,25 +542,46 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     if (typeof window !== 'undefined') {
-      const localToken = localStorage.getItem('BKO_SESSION_TOKEN');
-      if (localToken) {
-        const localCheck = inspectClientAuthToken(localToken, expectedUserId);
-        if (localCheck.usable) {
-          return localToken;
-        }
-        if (localCheck.expired) {
+      try {
+        if (forceRefresh) {
           localStorage.removeItem('BKO_SESSION_TOKEN');
+        } else {
+          const localToken = localStorage.getItem('BKO_SESSION_TOKEN');
+          if (localToken) {
+            const localCheck = inspectClientAuthToken(localToken, expectedUserId);
+            if (localCheck.usable) {
+              lastVerifiedTokenRef.current = localToken;
+              return localToken;
+            }
+            if (localCheck.expired) {
+              localStorage.removeItem('BKO_SESSION_TOKEN');
+            }
+          }
         }
+      } catch {
+        // ignore storage read error
+      }
+    }
+
+    // In-memory verified token fallback for active session (e.g. strict Safari Private / iframe storage partitioning)
+    if (!forceRefresh && activeUser && lastVerifiedTokenRef.current) {
+      const memCheck = inspectClientAuthToken(lastVerifiedTokenRef.current, activeUser.id);
+      if (memCheck.usable) {
+        return lastVerifiedTokenRef.current;
       }
     }
 
     // If an active Client/Livreur session lost its token (e.g. expired on mobile wake), try single-flight auto-login
     if (activeUser) {
+      let rememberDisabled = false;
+      try {
+        rememberDisabled =
+          typeof window !== 'undefined' && localStorage.getItem(BKO_REMEMBER_DEVICE_KEY) === '0';
+      } catch {
+        rememberDisabled = false;
+      }
       const canRecover =
-        (activeUser.role === 'client' || activeUser.role === 'livreur') &&
-        typeof window !== 'undefined' &&
-        localStorage.getItem(BKO_REMEMBER_DEVICE_KEY) !== '0' &&
-        Boolean(localStorage.getItem(BKO_AUTO_LOGIN_STORAGE_KEY));
+        (activeUser.role === 'client' || activeUser.role === 'livreur') && !rememberDisabled;
 
       if (canRecover) {
         if (!tokenRecoveryPromiseRef.current) {
@@ -623,6 +656,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             const meData = await meRes.json();
             if (active && meData?.success && meData.profile) {
               const p = meData.profile as UserProfile;
+              lastVerifiedTokenRef.current = serverToken;
+              currentUserRef.current = p;
               setCurrentUser(p);
               setActiveSpaceState(getAllowedSpaceForRole(p.role));
               setUserCourierProfile((meData.courier as CourierProfile) || null);
@@ -730,7 +765,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return;
       }
       if (session?.user && session.access_token) {
-        if (lastVerifiedTokenRef.current === session.access_token && event === 'INITIAL_SESSION') {
+        if (
+          lastVerifiedTokenRef.current === session.access_token &&
+          (event === 'INITIAL_SESSION' || event === 'SIGNED_IN')
+        ) {
           setIsAuthLoading(false);
           return;
         }
@@ -978,13 +1016,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       if (data.token && data.profile) {
+        lastVerifiedTokenRef.current = String(data.token);
         if (typeof window !== 'undefined') {
-          localStorage.setItem('BKO_SESSION_TOKEN', data.token);
-          if (data.autoLoginToken && rememberMe && (data.profile.role === 'client' || data.profile.role === 'livreur')) {
-            localStorage.setItem(BKO_REMEMBER_DEVICE_KEY, '1');
-            localStorage.setItem(BKO_AUTO_LOGIN_STORAGE_KEY, data.autoLoginToken);
-          } else {
-            localStorage.removeItem(BKO_AUTO_LOGIN_STORAGE_KEY);
+          try {
+            localStorage.setItem('BKO_SESSION_TOKEN', data.token);
+            if (data.autoLoginToken && rememberMe && (data.profile.role === 'client' || data.profile.role === 'livreur')) {
+              localStorage.setItem(BKO_REMEMBER_DEVICE_KEY, '1');
+              localStorage.setItem(BKO_AUTO_LOGIN_STORAGE_KEY, data.autoLoginToken);
+            } else {
+              localStorage.removeItem(BKO_AUTO_LOGIN_STORAGE_KEY);
+            }
+          } catch {
+            // fallback relies on lastVerifiedTokenRef
           }
         }
         if (data.mode === 'supabase' || data.mode === 'supabase_token') {
@@ -1077,6 +1120,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       if (resData.token) {
+        lastVerifiedTokenRef.current = String(resData.token);
         localStorage.setItem('BKO_SESSION_TOKEN', resData.token);
       }
       localStorage.removeItem(BKO_AUTO_LOGIN_STORAGE_KEY);
@@ -1165,6 +1209,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       if (!supabaseAccessToken && srvJson.token) {
         serverSessionToken = srvJson.token;
+        lastVerifiedTokenRef.current = String(srvJson.token);
         if (typeof window !== 'undefined') {
           localStorage.setItem('BKO_SESSION_TOKEN', srvJson.token);
           if (srvJson.autoLoginToken) {
@@ -1196,6 +1241,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           return { success: false, error: resJson.error || 'Échec de l’inscription client.' };
         }
         if (resJson.token) {
+          lastVerifiedTokenRef.current = String(resJson.token);
           localStorage.setItem('BKO_SESSION_TOKEN', resJson.token);
         }
         if (resJson.autoLoginToken) {
@@ -1357,6 +1403,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       if (!supabaseAccessToken && srvJson.token) {
         serverSessionToken = srvJson.token;
+        lastVerifiedTokenRef.current = String(srvJson.token);
         if (typeof window !== 'undefined') {
           localStorage.setItem('BKO_SESSION_TOKEN', srvJson.token);
           if (srvJson.autoLoginToken) {
@@ -1520,6 +1567,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           return { success: false, error: resJson.error || 'Échec de l’inscription livreur.' };
         }
         if (resJson.token) {
+          lastVerifiedTokenRef.current = String(resJson.token);
           localStorage.setItem('BKO_SESSION_TOKEN', resJson.token);
         }
         if (resJson.autoLoginToken) {
