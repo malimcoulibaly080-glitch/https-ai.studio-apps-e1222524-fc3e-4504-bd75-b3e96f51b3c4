@@ -6654,10 +6654,120 @@ app.post('/api/orders/accept-mission', async (req: Request, res: Response) => {
       }
     }
 
-    const { data: rpcRes, error: rpcErr } = await supabaseAdmin.rpc('accept_order_mission', {
+    const { data: initialRpcRes, error: rpcErr } = await supabaseAdmin.rpc('accept_order_mission', {
       p_order_id: orderId,
       p_courier_id: effectiveCourierId,
     });
+    let rpcRes: any = initialRpcRes;
+
+    if (!rpcErr && rpcRes?.error_code === 'AUTH_REQUIRED') {
+      const { data: courierRow } = await supabaseAdmin
+        .from('couriers')
+        .select('*')
+        .eq('id', effectiveCourierId)
+        .maybeSingle();
+
+      if (!courierRow || courierRow.status !== 'approuve' || courierRow.is_active === false) {
+        res.status(403).json({
+          success: false,
+          error_code: 'COURIER_NOT_APPROVED',
+          message: 'Livreur non validé ou inactif. Seul un livreur agréé peut accepter des courses.',
+        });
+        return;
+      }
+
+      const { data: ordBefore } = await supabaseAdmin
+        .from('orders')
+        .select('*')
+        .eq('id', orderId)
+        .maybeSingle();
+
+      if (!ordBefore) {
+        res.status(404).json({
+          success: false,
+          error_code: 'ORDER_NOT_FOUND',
+          message: 'Commande introuvable.',
+        });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const nextHistory = [
+        ...(Array.isArray(ordBefore.status_history) ? ordBefore.status_history : []),
+        {
+          status: 'livreur_affecte',
+          changed_at: nowIso,
+          changed_by_name: courierRow.full_name,
+          changed_by_id: courierRow.user_id,
+          note: 'Mission acceptée par le livreur',
+        },
+      ];
+
+      const { data: updatedOrder, error: updErr } = await supabaseAdmin
+        .from('orders')
+        .update({
+          courier_id: courierRow.id,
+          courier_name: courierRow.full_name,
+          courier_phone: courierRow.phone,
+          status: 'livreur_affecte',
+          accepted_at: nowIso,
+          updated_at: nowIso,
+          status_history: nextHistory,
+        })
+        .eq('id', orderId)
+        .is('courier_id', null)
+        .in('status', ['en_attente', 'confirmee'])
+        .select('*')
+        .maybeSingle();
+
+      if (updErr) {
+        res.status(500).json({ success: false, message: 'Erreur lors de la prise en charge de la mission.' });
+        return;
+      }
+      if (!updatedOrder) {
+        res.status(409).json({
+          success: false,
+          error_code: 'MISSION_UNAVAILABLE',
+          message: 'Cette commande a déjà été acceptée par un autre livreur ou n’est plus disponible.',
+        });
+        return;
+      }
+
+      try {
+        await supabaseAdmin.from('audit_logs').insert([
+          {
+            user_id: courierRow.user_id || authCheck.user.id,
+            user_email: courierRow.email || authCheck.user.email || courierRow.phone,
+            user_role: 'livreur',
+            action: 'MISSION_ACCEPTED',
+            entity_type: 'order',
+            entity_id: String(updatedOrder.id),
+            details: `Mission ${updatedOrder.tracking_number} acceptée par le livreur ${courierRow.full_name} (${courierRow.phone})`,
+          },
+        ]);
+      } catch {
+        // non-blocking audit log
+      }
+
+      if (updatedOrder.user_id) {
+        try {
+          await supabaseAdmin.from('notifications').insert([
+            {
+              user_id: updatedOrder.user_id,
+              type: 'commande_affectee',
+              title: 'Livreur en route pour votre colis',
+              message: `Votre commande ${updatedOrder.tracking_number} a été prise en charge par ${courierRow.full_name} (${courierRow.phone})`,
+              order_id: updatedOrder.id,
+            },
+          ]);
+        } catch {
+          // non-blocking notification
+        }
+      }
+
+      rpcRes = { success: true, order: updatedOrder };
+    }
+
     if (rpcErr) {
       res.status(500).json({ success: false, message: 'Erreur lors de la prise en charge de la mission.' });
       return;
@@ -6862,12 +6972,101 @@ app.post('/api/orders/update-status', async (req: Request, res: Response) => {
       return;
     }
 
-    const { data: rpcRes, error: rpcErr } = await supabaseAdmin.rpc('update_order_mission_step', {
+    const { data: initialRpcRes, error: rpcErr } = await supabaseAdmin.rpc('update_order_mission_step', {
       p_order_id: orderId,
       p_courier_id: ord.courier_id,
       p_new_status: newStatus,
       p_note: note ? sanitizeText(note, 200) : null,
     });
+    let rpcRes: any = initialRpcRes;
+
+    if (!rpcErr && rpcRes?.error_code === 'AUTH_REQUIRED') {
+      if (!['recuperation_effectuee', 'en_livraison'].includes(newStatus)) {
+        res.status(400).json({
+          success: false,
+          error: 'Transition de statut non autorisée via cette fonction.',
+        });
+        return;
+      }
+
+      const { data: courierRow } = ord.courier_id
+        ? await supabaseAdmin.from('couriers').select('*').eq('id', ord.courier_id).maybeSingle()
+        : { data: null };
+
+      if (!isAdmin && (!courierRow || courierRow.status !== 'approuve' || courierRow.is_active === false)) {
+        res.status(403).json({ success: false, error: 'Livreur non approuvé.' });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const safeNote = note ? sanitizeText(note, 200) : null;
+      const actorName = courierRow?.full_name || authCheck.user.full_name || 'Opérateur BKO';
+      const actorUserId = courierRow?.user_id || authCheck.user.id;
+      const nextHistory = [
+        ...(Array.isArray(ord.status_history) ? ord.status_history : []),
+        {
+          status: newStatus,
+          changed_at: nowIso,
+          changed_by_name: actorName,
+          changed_by_id: actorUserId,
+          note: safeNote || newStatus,
+        },
+      ];
+
+      let updateQuery = supabaseAdmin
+        .from('orders')
+        .update({
+          status: newStatus,
+          updated_at: nowIso,
+          status_history: nextHistory,
+        })
+        .eq('id', orderId)
+        .eq('status', ord.status);
+      if (ord.courier_id) {
+        updateQuery = updateQuery.eq('courier_id', ord.courier_id);
+      }
+      const { data: updatedOrder, error: updErr } = await updateQuery.select('*').maybeSingle();
+
+      if (updErr || !updatedOrder) {
+        res.status(400).json({
+          success: false,
+          error: 'Transition impossible ou mission modifiée simultanément.',
+        });
+        return;
+      }
+
+      try {
+        await supabaseAdmin.from('order_status_history').insert([
+          {
+            order_id: updatedOrder.id,
+            status: newStatus,
+            note: safeNote,
+            changed_by_id: actorUserId,
+            changed_by_name: actorName,
+          },
+        ]);
+      } catch {
+        // non-blocking status history
+      }
+
+      if (updatedOrder.user_id) {
+        try {
+          await supabaseAdmin.from('notifications').insert([
+            {
+              user_id: updatedOrder.user_id,
+              type: 'statut_change',
+              title: `Suivi ${updatedOrder.tracking_number} : ${String(newStatus).replace(/_/g, ' ')}`,
+              message: safeNote || 'Votre colis progresse vers sa destination.',
+              order_id: updatedOrder.id,
+            },
+          ]);
+        } catch {
+          // non-blocking notification
+        }
+      }
+
+      rpcRes = { success: true, order: updatedOrder };
+    }
 
     if (rpcErr || !rpcRes?.success) {
       res.status(400).json({ success: false, error: rpcRes?.message || 'Transition refusée.' });
@@ -6989,11 +7188,189 @@ async function handleOtpDeliveryConfirmation(req: Request, res: Response) {
 
   if (authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin()) {
     const supabaseAdmin = createAdminClient();
-    const { data: rpcRes, error: rpcErr } = await supabaseAdmin.rpc('confirm_order_delivery_otp', {
+    const { data: initialRpcRes, error: rpcErr } = await supabaseAdmin.rpc('confirm_order_delivery_otp', {
       p_order_id: orderId,
       p_courier_id: courierId,
       p_otp_code: submittedOtp,
     });
+    let rpcRes: any = initialRpcRes;
+
+    if (!rpcErr && rpcRes?.error_code === 'AUTH_REQUIRED') {
+      const { data: courierRow } = await supabaseAdmin
+        .from('couriers')
+        .select('*')
+        .eq('id', courierId)
+        .maybeSingle();
+
+      if (!courierRow || courierRow.status !== 'approuve' || courierRow.is_active === false) {
+        res.status(403).json({
+          success: false,
+          error_code: 'COURIER_NOT_APPROVED',
+          message: 'Livreur non approuvé.',
+        });
+        return;
+      }
+
+      const { data: orderRow } = await supabaseAdmin
+        .from('orders')
+        .select('*')
+        .eq('id', orderId)
+        .eq('courier_id', courierId)
+        .maybeSingle();
+
+      if (!orderRow) {
+        res.status(403).json({
+          success: false,
+          error_code: 'ORDER_NOT_ASSIGNED',
+          message: 'Commande introuvable ou non attribuée à ce livreur.',
+        });
+        return;
+      }
+
+      if (orderRow.status !== 'en_livraison') {
+        res.status(400).json({
+          success: false,
+          error_code: 'INVALID_STATUS',
+          message: 'La commande doit être au statut "en livraison" pour être clôturée.',
+        });
+        return;
+      }
+
+      const expectedOtp = String(orderRow.otp_code || orderRow.confirmation_code || '').trim();
+      const otpMatches =
+        expectedOtp.length > 0 &&
+        expectedOtp.length === submittedOtp.length &&
+        crypto.timingSafeEqual(Buffer.from(expectedOtp, 'utf8'), Buffer.from(submittedOtp, 'utf8'));
+
+      if (!otpMatches) {
+        res.status(403).json({
+          success: false,
+          error_code: 'INVALID_OTP',
+          message: 'Code OTP client invalide. Demandez les 4 chiffres au destinataire.',
+        });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const nextHistory = [
+        ...(Array.isArray(orderRow.status_history) ? orderRow.status_history : []),
+        {
+          status: 'livree',
+          changed_at: nowIso,
+          changed_by_name: courierRow.full_name,
+          changed_by_id: courierRow.user_id,
+          note: 'Livraison confirmée par code OTP client.',
+        },
+      ];
+
+      const { data: deliveredOrder, error: updErr } = await supabaseAdmin
+        .from('orders')
+        .update({
+          status: 'livree',
+          delivered_at: nowIso,
+          updated_at: nowIso,
+          ...(orderRow.payment_method === 'especes' ? { payment_status: 'paye' } : {}),
+          status_history: nextHistory,
+        })
+        .eq('id', orderId)
+        .eq('courier_id', courierId)
+        .eq('status', 'en_livraison')
+        .select('*')
+        .maybeSingle();
+
+      if (updErr || !deliveredOrder) {
+        res.status(400).json({
+          success: false,
+          error_code: 'INVALID_STATUS',
+          message: 'Impossible de clôturer cette commande (statut modifié simultanément).',
+        });
+        return;
+      }
+
+      const ratePercent = Number(courierRow.commission_rate_percent || DEFAULT_COURIER_COMMISSION_PERCENT);
+      const earnings = Math.round(Number(deliveredOrder.delivery_fee_fcfa || 0) * (ratePercent / 100));
+
+      try {
+        await supabaseAdmin
+          .from('couriers')
+          .update({
+            total_deliveries: Number(courierRow.total_deliveries || 0) + 1,
+            total_earnings_fcfa: Number(courierRow.total_earnings_fcfa || 0) + earnings,
+          })
+          .eq('id', courierId);
+      } catch {
+        // non-blocking courier counter update
+      }
+
+      if (deliveredOrder.payment_method === 'especes') {
+        try {
+          await supabaseAdmin
+            .from('payments')
+            .update({
+              status: 'paye',
+              collected_by_courier_id: courierId,
+              received_at: nowIso,
+              notes: `Encaissé en espèces par ${courierRow.full_name} (OTP vérifié)`,
+            })
+            .eq('order_id', orderId);
+        } catch {
+          // non-blocking payment update
+        }
+      }
+
+      try {
+        await supabaseAdmin.from('order_status_history').insert([
+          {
+            order_id: deliveredOrder.id,
+            status: 'livree',
+            note: 'Livraison clôturée avec validation OTP',
+            changed_by_id: courierRow.user_id,
+            changed_by_name: courierRow.full_name,
+          },
+        ]);
+      } catch {
+        // non-blocking history
+      }
+
+      try {
+        await supabaseAdmin.from('audit_logs').insert([
+          {
+            user_id: courierRow.user_id || authCheck.user.id,
+            user_email: courierRow.email || authCheck.user.email || courierRow.phone,
+            user_role: 'livreur',
+            action: 'DELIVERY_CONFIRMED_OTP',
+            entity_type: 'order',
+            entity_id: String(deliveredOrder.id),
+            details: `Livraison ${deliveredOrder.tracking_number} confirmée avec OTP par ${courierRow.full_name}. Commission: ${earnings} FCFA`,
+          },
+        ]);
+      } catch {
+        // non-blocking audit
+      }
+
+      if (deliveredOrder.user_id) {
+        try {
+          await supabaseAdmin.from('notifications').insert([
+            {
+              user_id: deliveredOrder.user_id,
+              type: 'livraison_terminee',
+              title: `Colis ${deliveredOrder.tracking_number} livré avec succès`,
+              message: "La remise a été certifiée par code OTP. Merci d'utiliser BKO-Livraison !",
+              order_id: deliveredOrder.id,
+            },
+          ]);
+        } catch {
+          // non-blocking notification
+        }
+      }
+
+      rpcRes = {
+        success: true,
+        order: deliveredOrder,
+        courier_earnings_fcfa: earnings,
+      };
+    }
+
     if (rpcErr) {
       res.status(500).json({ success: false, message: 'Erreur lors de la validation OTP.' });
       return;
