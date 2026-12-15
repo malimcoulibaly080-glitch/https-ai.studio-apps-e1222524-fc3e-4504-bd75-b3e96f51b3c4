@@ -1392,3 +1392,153 @@ test('Project ZIP archive generator excludes all secrets/caches and writes valid
   assert.ok(names.includes('bko-livraison/database/13_taxi_transport_service.sql'));
   assert.equal(names.some((n) => n.endsWith('/.env') || n.includes('node_modules')), false);
 });
+
+import {
+  SOC_MODULES,
+  redactSensitiveString,
+  sanitizeSocMetadata,
+  maskIpAddress,
+  isValidSocIncidentTransition,
+  classifyAuthFailureBurst,
+  detectOrderAssignmentAnomalies,
+  evaluateCourierGpsHealth,
+  buildCanonicalAuditPayload,
+  verifyHashChainEntries,
+  buildSocReportCsv,
+  type SocAuditTrailEntry,
+} from './socEngine';
+
+test('SOC Engine enforces 13 modules, redacts secrets, verifies transitions, and detects hash tampering', () => {
+  assert.equal(SOC_MODULES.length, 13);
+
+  const redacted = redactSensitiveString('Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9 otp=482910 sb_secret_abc123');
+  assert.equal(redacted.includes('eyJhbGci'), false);
+  assert.equal(redacted.includes('482910'), false);
+  assert.equal(redacted.includes('sb_secret_abc123'), false);
+
+  const meta = sanitizeSocMetadata({
+    password: 'MySecretPassword',
+    otp_code: '1234',
+    token: 'tok-abc',
+    route: '/api/orders/create',
+    latency_ms: 42,
+  });
+  assert.equal(meta.password, '[REDACTED]');
+  assert.equal(meta.otp_code, '[REDACTED]');
+  assert.equal(meta.token, '[REDACTED]');
+  assert.equal(meta.route, '/api/orders/create');
+  assert.equal(meta.latency_ms, 42);
+
+  assert.equal(maskIpAddress('197.155.12.88'), '197.155.12.xxx');
+  assert.equal(isValidSocIncidentTransition('NEW', 'INVESTIGATING'), true);
+  assert.equal(isValidSocIncidentTransition('RESOLVED', 'NEW'), false);
+
+  assert.equal(classifyAuthFailureBurst(4, 5), null);
+  assert.equal(classifyAuthFailureBurst(5, 5), 'MEDIUM');
+  assert.equal(classifyAuthFailureBurst(10, 5), 'HIGH');
+  assert.equal(classifyAuthFailureBurst(20, 5), 'CRITICAL');
+
+  const anomalies = detectOrderAssignmentAnomalies(
+    [
+      { id: 'o1', tracking_number: 'BKO-1', status: 'en_livraison', courier_id: null },
+      { id: 'o2', tracking_number: 'BKO-2', status: 'en_livraison', courier_id: 'c-susp' },
+      { id: 'o3', tracking_number: 'BKO-3', status: 'en_livraison', courier_id: 'c-ok' },
+    ],
+    [
+      { id: 'c-susp', status: 'suspendu', is_active: false },
+      { id: 'c-ok', status: 'approuve', is_active: true },
+    ]
+  );
+  assert.equal(anomalies.length, 2);
+
+  const nowMs = Date.UTC(2026, 11, 14, 12, 0, 0);
+  const gpsHealth = evaluateCourierGpsHealth(
+    [
+      { id: 'c1', full_name: 'Live Courier', status: 'approuve', is_online: true },
+      { id: 'c2', full_name: 'Stale Courier', status: 'approuve', is_online: true },
+      { id: 'c3', full_name: 'Missing GPS Courier', status: 'approuve', is_online: true },
+    ],
+    {
+      c1: { lat: 12.64, lng: -8.01, updated_at: new Date(nowMs - 20_000).toISOString() },
+      c2: { lat: 12.63, lng: -8.02, updated_at: new Date(nowMs - 600_000).toISOString() },
+    },
+    [],
+    180,
+    nowMs
+  );
+  assert.equal(gpsHealth.find((g) => g.courier_id === 'c1')?.sync_state, 'LIVE');
+  assert.equal(gpsHealth.find((g) => g.courier_id === 'c2')?.sync_state, 'STALE');
+  assert.equal(gpsHealth.find((g) => g.courier_id === 'c3')?.sync_state, 'MISSING');
+
+  // Hash-chain verification + tamper detection
+  const hashFn = (s: string) => crypto.createHash('sha256').update(s, 'utf8').digest('hex');
+  const e1Base: Omit<SocAuditTrailEntry, 'entry_hash'> = {
+    seq_id: 1,
+    event_id: 'ev-1',
+    occurred_at_utc: '2026-12-14T10:00:00.000Z',
+    actor_id: 'adm-1',
+    actor_role: 'admin',
+    actor_label: 'admin@bko.ml',
+    action_type: 'ADMIN_LOGIN',
+    resource_type: 'auth',
+    resource_id: null,
+    outcome: 'SUCCESS',
+    correlation_id: 'corr-1',
+    metadata: { ok: true },
+    prev_hash: '0'.repeat(64),
+  };
+  const e1: SocAuditTrailEntry = { ...e1Base, entry_hash: hashFn(buildCanonicalAuditPayload(e1Base)) };
+  const e2Base: Omit<SocAuditTrailEntry, 'entry_hash'> = {
+    seq_id: 2,
+    event_id: 'ev-2',
+    occurred_at_utc: '2026-12-14T10:01:00.000Z',
+    actor_id: 'adm-1',
+    actor_role: 'admin',
+    actor_label: 'admin@bko.ml',
+    action_type: 'SOC_CONFIG_UPDATED',
+    resource_type: 'soc_config',
+    resource_id: '1',
+    outcome: 'SUCCESS',
+    correlation_id: 'corr-2',
+    metadata: { gps: 180 },
+    prev_hash: e1.entry_hash,
+  };
+  const e2: SocAuditTrailEntry = { ...e2Base, entry_hash: hashFn(buildCanonicalAuditPayload(e2Base)) };
+
+  assert.equal(verifyHashChainEntries([e1, e2], hashFn).intact, true);
+  const tampered: SocAuditTrailEntry = { ...e2, outcome: 'DENIED' };
+  const broken = verifyHashChainEntries([e1, tampered], hashFn);
+  assert.equal(broken.intact, false);
+  assert.equal(broken.brokenAtSeqId, 2);
+
+  const csv = buildSocReportCsv({
+    period: 'daily',
+    generated_at_utc: '2026-12-14T12:00:00Z',
+    window_start_utc: '2026-12-13T12:00:00Z',
+    window_end_utc: '2026-12-14T12:00:00Z',
+    availability_percent: 100,
+    observed_metrics: {
+      total_http_requests: 50,
+      p50_latency_ms: 12,
+      p95_latency_ms: 48,
+      http_4xx_count: 1,
+      http_5xx_count: 0,
+      failed_auth_attempts: 2,
+      unauthorized_admin_attempts: 1,
+      incidents_total: 1,
+      incidents_unresolved: 0,
+      alerts_open: 0,
+      admin_actions_count: 3,
+      payment_failed_count: 0,
+      payment_verified_count: 2,
+      gps_active_couriers: 1,
+      gps_stale_couriers: 0,
+    },
+    unavailable_sources: ['Google Maps Platform'],
+    incidents_by_severity: { INFO: 0, LOW: 0, MEDIUM: 1, HIGH: 0, CRITICAL: 0 },
+    top_corrective_actions: [],
+  });
+  assert.match(csv, /Disponibilité observée \(%\),100/);
+  assert.match(csv, /Google Maps Platform/);
+});
+

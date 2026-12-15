@@ -11,6 +11,7 @@ import { AdminDashboardStats } from '../../components/admin/AdminDashboardStats'
 import { DatabaseManagerTab } from '../../components/admin/DatabaseManagerTab';
 import { AdminWalletFinanceSection } from '../../components/admin/AdminWalletFinanceSection';
 import { AdminFleetLiveMap } from '../../components/admin/AdminFleetLiveMap';
+import { SocSecurityCenter } from '../../components/admin/soc/SocSecurityCenter';
 import { DEFAULT_COURIER_COMMISSION_PERCENT } from '../../lib/commission';
 import { apiFetch } from '../../lib/apiClient';
 import {
@@ -38,6 +39,7 @@ import {
   History,
   UserCheck,
   Search,
+  ShieldAlert,
   ShieldCheck,
   PlayCircle,
   ChevronLeft,
@@ -49,6 +51,7 @@ import { AuditLogEntry, ClientProfile, CourierProfile, ExpenseCategory, OrderSer
 
 type AdminTab =
   | 'dashboard'
+  | 'soc'
   | 'fleet_map'
   | 'applications'
   | 'couriers'
@@ -981,6 +984,21 @@ export const AdminPortal: React.FC = () => {
         >
           <Clock className="w-4 h-4" /> Journal d&apos;audit ({auditLogs.length})
         </button>
+
+        {isPrimaryAdmin && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('soc')}
+            className={`min-h-[42px] flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition shrink-0 whitespace-nowrap ${
+              activeTab === 'soc'
+                ? 'bg-sky-600 text-white shadow-md shadow-sky-950/40'
+                : 'text-sky-300 hover:text-white hover:bg-zinc-900 border border-sky-500/30'
+            }`}
+          >
+            <ShieldAlert className="w-4 h-4 text-sky-400" />
+            <span>Centre de Cybersécurité</span>
+          </button>
+        )}
 
         {isPrimaryAdmin && (
           <button
@@ -2496,6 +2514,18 @@ export const AdminPortal: React.FC = () => {
               </div>
             )}
           </motion.div>
+        )}
+
+        {/* TAB SOC: BKO-LIVRAISON SECURITY OPERATIONS CENTER */}
+        {activeTab === 'soc' && isPrimaryAdmin && (
+          <SocSecurityCenter
+            getAuthToken={getAuthToken}
+            orders={orders}
+            couriers={couriers}
+            clients={clients}
+            payments={payments}
+            auditLogs={auditLogs}
+          />
         )}
 
         {/* TAB 10: PLATFORM SETTINGS & PRICING */}

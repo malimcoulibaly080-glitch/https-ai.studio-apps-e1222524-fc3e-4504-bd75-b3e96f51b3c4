@@ -1686,6 +1686,91 @@ test('E2E HTTP Lifecycle & Security Hardening Tests (Auth, RBAC, RLS isolation, 
     assert.ok(zipBytes.includes(Buffer.from('bko-livraison/database/13_taxi_transport_service.sql', 'utf8')));
     assert.equal(zipBytes.includes(Buffer.from('bko-livraison/.env\0', 'utf8')), false);
     assert.equal(zipBytes.includes(Buffer.from('sb_secret_', 'utf8')), false);
+
+    // 29. BKO-LIVRAISON SOC & CYBERSECURITY CENTER : RBAC strict (401/403), détection, workflow incidents/alertes, SHA-256, rapports CSV
+    const unauthSocRes = await get('/api/admin/soc/overview');
+    assert.equal(unauthSocRes.status, 401);
+
+    const cliSocRes = await get('/api/admin/soc/overview', clientToken);
+    assert.equal(cliSocRes.status, 403);
+
+    const courSocRes = await get('/api/admin/soc/incidents', c1Token);
+    assert.equal(courSocRes.status, 403);
+
+    const adminSocOverview = await get('/api/admin/soc/overview', adminToken);
+    assert.equal(adminSocOverview.status, 200);
+    assert.equal(adminSocOverview.data.success, true);
+    assert.equal(typeof adminSocOverview.data.availabilityPercent, 'number');
+    assert.ok(adminSocOverview.data.services.app);
+    assert.ok(adminSocOverview.data.telemetry.runtimeEnvironment.nodeVersion);
+
+    // Vérifier qu'une tentative non autorisée a bien été détectée dans les incidents & le journal d'audit SHA-256
+    const incListRes = await get('/api/admin/soc/incidents', adminToken);
+    assert.equal(incListRes.status, 200);
+    assert.ok(incListRes.data.incidents.length >= 1);
+    const firstInc = incListRes.data.incidents[0];
+
+    const patchIncHttp = await fetch(`${baseUrl}/api/admin/soc/incidents/${encodeURIComponent(firstInc.id)}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ status: 'INVESTIGATING', note: 'Analyse L3 SOC effectuée' }),
+    });
+    assert.equal(patchIncHttp.status, 200);
+    const patchIncJson = await patchIncHttp.json();
+    assert.equal(patchIncJson.incident.status, 'INVESTIGATING');
+    assert.ok(patchIncJson.incident.intervention_history.length >= 1);
+
+    const alertsRes = await get('/api/admin/soc/alerts', adminToken);
+    assert.equal(alertsRes.status, 200);
+    if (alertsRes.data.alerts.length > 0) {
+      const al = alertsRes.data.alerts[0];
+      const ackRes = await post(
+        `/api/admin/soc/alerts/${encodeURIComponent(al.id)}/ack`,
+        { status: 'ACKNOWLEDGED', note: 'Pris en charge SOC' },
+        adminToken
+      );
+      assert.equal(ackRes.status, 200);
+      assert.equal(ackRes.data.alert.status, 'ACKNOWLEDGED');
+    }
+
+    const auditVerifyRes = await get('/api/admin/soc/audit-verify?limit=100', adminToken);
+    assert.equal(auditVerifyRes.status, 200);
+    assert.equal(auditVerifyRes.data.verification.intact, true);
+    assert.ok(auditVerifyRes.data.verification.checkedCount >= 1);
+    assert.ok(
+      auditVerifyRes.data.entries.some((e: any) => e.action_type === 'SOC_UNAUTHORIZED_ACCESS' && e.outcome === 'DENIED')
+    );
+
+    // Rapports & CSV
+    const repRes = await get('/api/admin/soc/reports?period=daily', adminToken);
+    assert.equal(repRes.status, 200);
+    assert.equal(repRes.data.report.period, 'daily');
+    assert.ok(typeof repRes.data.report.observed_metrics.total_http_requests === 'number');
+
+    const csvExportRes = await fetch(`${baseUrl}/api/admin/soc/reports/export?period=weekly`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(csvExportRes.status, 200);
+    assert.match(csvExportRes.headers.get('content-type') || '', /text\/csv/);
+    const csvText = await csvExportRes.text();
+    assert.match(csvText, /BKO-Livraison SOC \(WEEKLY\)/);
+
+    // Config SOC GET + PUT
+    const putCfgHttp = await fetch(`${baseUrl}/api/admin/soc/config`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ gps_stale_threshold_seconds: 240, max_failed_logins_window: 6 }),
+    });
+    assert.equal(putCfgHttp.status, 200);
+    const putCfgJson = await putCfgHttp.json();
+    assert.equal(putCfgJson.config.gps_stale_threshold_seconds, 240);
+    assert.equal(putCfgJson.config.max_failed_logins_window, 6);
   } finally {
     if (prevSmsWebhookUrl === undefined) {
       delete process.env.SMS_WEBHOOK_URL;

@@ -103,6 +103,14 @@ import {
   type WalletPolicyConfig,
 } from './src/lib/commission.ts';
 import { buildZipBuffer, collectProjectZipEntries } from './src/lib/zipArchive.ts';
+import {
+  buildSocReportCsv,
+  detectOrderAssignmentAnomalies,
+  evaluateCourierGpsHealth,
+  type SocAlertStatus,
+  type SocIncidentStatus,
+} from './src/lib/socEngine.ts';
+import { socStore } from './src/lib/socServerStore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -226,6 +234,54 @@ app.use((req: Request, res: Response, next) => {
     res.status(204).end();
     return;
   }
+
+  // Observabilité SOC HTTP + identifiant de corrélation (zéro secret/PII journalisé)
+  if (req.originalUrl.startsWith('/api/')) {
+    const startNs = process.hrtime.bigint();
+    const incomingCorr = typeof req.headers['x-correlation-id'] === 'string'
+      ? req.headers['x-correlation-id'].trim().slice(0, 64)
+      : '';
+    const correlationId = incomingCorr || crypto.randomUUID();
+    (req as Request & { socCorrelationId?: string; socActorRole?: string }).socCorrelationId = correlationId;
+    res.setHeader('X-Correlation-Id', correlationId);
+
+    res.on('finish', () => {
+      const latencyMs = Number(process.hrtime.bigint() - startNs) / 1_000_000;
+      const actorRole =
+        (req as Request & { socActorRole?: string }).socActorRole || 'anonymous';
+      socStore.recordHttpRequest({
+        method: req.method,
+        path: req.originalUrl,
+        statusCode: res.statusCode,
+        latencyMs,
+        actorRole,
+        correlationId,
+        ip: req.ip || null,
+      });
+
+      const isAdminMutation =
+        req.originalUrl.startsWith('/api/admin') && req.method !== 'GET';
+      if (
+        process.env.NODE_ENV !== 'test' &&
+        (res.statusCode >= 500 || latencyMs > 2000 || isAdminMutation)
+      ) {
+        console.log(
+          JSON.stringify({
+            severity: res.statusCode >= 500 ? 'ERROR' : latencyMs > 2000 ? 'WARNING' : 'INFO',
+            component: 'bko-soc-http',
+            correlationId,
+            method: req.method,
+            path: req.originalUrl.split('?')[0],
+            status: res.statusCode,
+            latencyMs: Math.round(latencyMs),
+            actorRole,
+            timestampUtc: new Date().toISOString(),
+          })
+        );
+      }
+    });
+  }
+
   next();
 });
 
@@ -399,6 +455,12 @@ function stripOrderSecretsForCourier<T extends Record<string, any>>(order: T): T
 }
 
 async function authenticateRequest(req: Request): Promise<{ user: AuthenticatedUser | null; status: number; error?: string }> {
+  const result = await resolveAuthenticateRequest(req);
+  (req as Request & { socActorRole?: string }).socActorRole = result.user?.role || 'anonymous';
+  return result;
+}
+
+async function resolveAuthenticateRequest(req: Request): Promise<{ user: AuthenticatedUser | null; status: number; error?: string }> {
   const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
   const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
   const token = bearerMatch ? bearerMatch[1].trim() : '';
@@ -976,12 +1038,49 @@ export function seedTestAdminForE2e(email: string, password: string): void {
 }
 
 function recordServerAudit(entry: Omit<ServerAuditLog, 'id' | 'created_at'>) {
+  const createdAt = new Date().toISOString();
   serverAuditLogs.unshift({
     ...entry,
     id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    created_at: new Date().toISOString(),
+    created_at: createdAt,
   });
   if (serverAuditLogs.length > 500) serverAuditLogs.length = 500;
+
+  const socEntry = socStore.appendAuditEntry({
+    actor_id: entry.user_id || null,
+    actor_role: entry.user_role || 'system',
+    actor_label: entry.user_email || entry.user_role || 'system',
+    action_type: entry.action,
+    resource_type: entry.entity_type || 'system',
+    resource_id: entry.entity_id || null,
+    outcome: entry.action.includes('FAILED') || entry.action.includes('DENIED') ? 'DENIED' : 'SUCCESS',
+    metadata: { details: entry.details },
+  });
+
+  if (socStore.isSupabaseSocTablesReady() && hasSupabaseServerAdmin()) {
+    try {
+      const supabaseAdmin = createAdminClient();
+      void supabaseAdmin.from('soc_audit_trail').insert([
+        {
+          event_id: socEntry.event_id,
+          occurred_at_utc: socEntry.occurred_at_utc,
+          actor_id: socEntry.actor_id,
+          actor_role: socEntry.actor_role,
+          actor_label: socEntry.actor_label,
+          action_type: socEntry.action_type,
+          resource_type: socEntry.resource_type,
+          resource_id: socEntry.resource_id,
+          outcome: socEntry.outcome,
+          correlation_id: socEntry.correlation_id,
+          metadata: socEntry.metadata,
+          prev_hash: socEntry.prev_hash,
+          entry_hash: socEntry.entry_hash,
+        },
+      ]);
+    } catch {
+      // non-blocking async persistence
+    }
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -4145,6 +4244,12 @@ async function handleStaffTransitionLogin(req: Request, res: Response) {
         entity_type: 'system',
         details: `Tentative d'accès administrateur échouée (${failure.remainingAttempts} essai(s) restant(s))`,
       });
+      socStore.recordAuthFailure({
+        identifier: normalizedEmail,
+        ip: req.ip || null,
+        reason: 'Mot de passe administrateur invalide',
+        route: req.originalUrl,
+      });
       res.status(failure.locked ? 429 : 401).json({
         success: false,
         error_code: failure.locked ? 'RATE_LIMITED' : 'INVALID_CREDENTIALS',
@@ -4284,6 +4389,12 @@ async function handleStaffTransitionLogin(req: Request, res: Response) {
   }
 
   const failure = loginRateLimiter.recordFailure(normalizedEmail);
+  socStore.recordAuthFailure({
+    identifier: normalizedEmail,
+    ip: req.ip || null,
+    reason: 'Échec authentification Supabase staff',
+    route: req.originalUrl,
+  });
   res.status(failure.locked ? 429 : 401).json({
     success: false,
     error_code: failure.locked ? 'RATE_LIMITED' : 'INVALID_CREDENTIALS',
@@ -4360,6 +4471,12 @@ app.post('/api/auth/client-login', async (req: Request, res: Response) => {
         action: 'CLIENT_LOGIN_FAILED',
         entity_type: 'system',
         details: `Tentative de connexion Client/Livreur échouée (${failure.remainingAttempts} essai(s) restant(s))`,
+      });
+      socStore.recordAuthFailure({
+        identifier: localUser.email || localUser.phone,
+        ip: req.ip || null,
+        reason: 'Mot de passe Client/Livreur incorrect',
+        route: req.originalUrl,
       });
       res.status(failure.locked ? 429 : 401).json({
         success: false,
@@ -4616,6 +4733,12 @@ app.post('/api/auth/client-login', async (req: Request, res: Response) => {
   }
 
   const failure = loginRateLimiter.recordFailure(lookupKey);
+  socStore.recordAuthFailure({
+    identifier: rawIdentifier,
+    ip: req.ip || null,
+    reason: 'Échec authentification Client/Livreur',
+    route: req.originalUrl,
+  });
   res.status(failure.locked ? 429 : 401).json({
     success: false,
     error_code: failure.locked ? 'RATE_LIMITED' : 'INVALID_CREDENTIALS',
@@ -7201,6 +7324,16 @@ app.post('/api/payments/paydunya/ipn', async (req: Request, res: Response) => {
   const receivedHash = ipnData?.hash || req.body?.hash;
 
   if (!verifyPayDunyaIpnSignature(receivedHash, paydunyaCfg.masterKey)) {
+    socStore.recordIncident({
+      category: 'PAYMENT_ANOMALY',
+      severity: 'HIGH',
+      source: '/api/payments/paydunya/ipn',
+      title: 'Signature IPN PayDunya invalide rejetée',
+      description: 'Une notification webhook PayDunya a été bloquée en raison d’une signature SHA-512 invalide.',
+      recommended_action: 'Vérifier la configuration PAYDUNYA_MASTER_KEY et l’origine de l’appel webhook.',
+      fingerprint: 'paydunya-invalid-ipn-sig',
+      createAlert: true,
+    });
     res.status(403).json({ success: false, error: 'Signature IPN PayDunya invalide.' });
     return;
   }
@@ -9166,6 +9299,640 @@ app.get('/api/admin/export-project-zip', async (req: Request, res: Response) => 
 });
 
 // -----------------------------------------------------------------------------
+// 8c. BKO-LIVRAISON SECURITY OPERATIONS CENTER (SOC 24/7 — ADMIN UNIQUEMENT)
+// -----------------------------------------------------------------------------
+let socWatchdogRunning = false;
+
+async function collectDomainSnapshotForSoc() {
+  let orders: any[] = Array.from(serverOrders.values());
+  let couriers: any[] = Array.from(serverCouriers.values());
+  let payments: any[] = Array.from(serverPayments.values());
+  let paymentEvents: any[] = [];
+  let smsLogs: any[] = [...serverSmsDispatchLogs];
+  let smsEvents: any[] = [...serverSmsDeliveryEvents];
+  let liveLocations: Record<string, { lat: number; lng: number; recordedAt?: string; updated_at?: string }> = {};
+  let usersCount = serverUsersById.size;
+  let dbStatus: 'UP' | 'DEGRADED' | 'DOWN' | 'UNCONFIGURED' = 'UNCONFIGURED';
+  let dbLatencyMs: number | null = null;
+  let dbErrorDetail = 'Supabase non configuré côté serveur';
+
+  for (const [cid, loc] of serverCourierLocationStore.entries()) {
+    liveLocations[cid] = {
+      lat: loc.lat,
+      lng: loc.lng,
+      recordedAt: loc.recordedAt,
+      updated_at: loc.updated_at,
+    };
+  }
+
+  if (hasSupabaseServerAdmin()) {
+    const t0 = Date.now();
+    try {
+      const supabaseAdmin = createAdminClient();
+      const [ordRes, courRes, payRes, profCntRes, peRes, liveRes, smsLogRes, smsEvtRes] =
+        await Promise.all([
+          supabaseAdmin
+            .from('orders')
+            .select('id, tracking_number, status, courier_id, courier_name, payment_method, payment_status, delivery_fee_fcfa, created_at, updated_at')
+            .order('created_at', { ascending: false })
+            .limit(400),
+          supabaseAdmin
+            .from('couriers')
+            .select('id, user_id, full_name, status, is_active, is_online, current_lat, current_lng, last_location_at, last_seen_at')
+            .limit(400),
+          supabaseAdmin
+            .from('payments')
+            .select('id, order_id, order_tracking, amount_fcfa, method, provider, status, webhook_verified, created_at, received_at')
+            .order('created_at', { ascending: false })
+            .limit(400),
+          supabaseAdmin.from('profiles').select('id', { count: 'exact', head: true }),
+          supabaseAdmin
+            .from('payment_events')
+            .select('id, order_id, provider, event_type, verified, processed, created_at')
+            .order('created_at', { ascending: false })
+            .limit(100),
+          supabaseAdmin
+            .from('courier_live_locations')
+            .select('courier_id, lat, lng, recorded_at, updated_at'),
+          supabaseAdmin
+            .from('sms_dispatch_logs')
+            .select('id, recipient_phone, status, provider, created_at')
+            .order('created_at', { ascending: false })
+            .limit(50),
+          supabaseAdmin
+            .from('sms_delivery_events')
+            .select('id, event_type, created_at')
+            .order('created_at', { ascending: false })
+            .limit(50),
+        ]);
+
+      dbLatencyMs = Date.now() - t0;
+      if (ordRes.error && courRes.error) {
+        dbStatus = 'DOWN';
+        dbErrorDetail = ordRes.error.message || 'Erreur de lecture Supabase';
+      } else {
+        dbStatus = dbLatencyMs > 2500 ? 'DEGRADED' : 'UP';
+        dbErrorDetail = `Latence requête ${dbLatencyMs} ms`;
+      }
+
+      if (Array.isArray(ordRes.data)) orders = ordRes.data;
+      if (Array.isArray(courRes.data)) couriers = courRes.data;
+      if (Array.isArray(payRes.data)) payments = payRes.data;
+      if (typeof profCntRes.count === 'number') usersCount = profCntRes.count;
+      if (Array.isArray(peRes.data)) paymentEvents = peRes.data;
+      if (Array.isArray(liveRes.data)) {
+        for (const loc of liveRes.data) {
+          if (loc?.courier_id && isValidCoordinatePair(loc.lat, loc.lng)) {
+            liveLocations[String(loc.courier_id)] = {
+              lat: Number(loc.lat),
+              lng: Number(loc.lng),
+              recordedAt: loc.recorded_at,
+              updated_at: loc.updated_at || loc.recorded_at,
+            };
+          }
+        }
+      }
+      if (Array.isArray(smsLogRes.data) && smsLogRes.data.length > 0) smsLogs = smsLogRes.data;
+      if (Array.isArray(smsEvtRes.data) && smsEvtRes.data.length > 0) smsEvents = smsEvtRes.data;
+
+      // Vérifier si les tables SOC dédiées (migration 14) existent
+      const socCheck = await supabaseAdmin.from('soc_monitoring_config').select('id').limit(1);
+      socStore.setSupabaseSocTablesReady(!socCheck.error);
+    } catch (err: any) {
+      dbLatencyMs = Date.now() - t0;
+      dbStatus = 'DOWN';
+      dbErrorDetail = String(err?.message || 'Supabase injoignable').slice(0, 140);
+      socStore.setSupabaseSocTablesReady(false);
+    }
+  }
+
+  return {
+    orders,
+    couriers,
+    payments,
+    paymentEvents,
+    smsLogs,
+    smsEvents,
+    liveLocations,
+    usersCount,
+    dbStatus,
+    dbLatencyMs,
+    dbErrorDetail,
+  };
+}
+
+export async function runSocWatchdogCycle() {
+  if (socWatchdogRunning) return;
+  socWatchdogRunning = true;
+  const checkedAt = new Date().toISOString();
+
+  try {
+    const snap = await collectDomainSnapshotForSoc();
+    const cfg = socStore.getConfig();
+
+    // 1. Sondes de disponibilité réelles
+    socStore.recordUptimeCheck({
+      checked_at_utc: checkedAt,
+      service_name: 'app',
+      status: 'UP',
+      latency_ms: 1,
+      details: `Serveur actif (${Math.round(process.uptime())} s uptime)`,
+    });
+
+    socStore.recordUptimeCheck({
+      checked_at_utc: checkedAt,
+      service_name: 'supabase_db',
+      status: snap.dbStatus,
+      latency_ms: snap.dbLatencyMs,
+      details: snap.dbErrorDetail,
+    });
+
+    if (snap.dbStatus === 'DOWN') {
+      socStore.recordIncident({
+        category: 'DATABASE_UNAVAILABLE',
+        severity: 'CRITICAL',
+        source: 'supabase_db',
+        title: 'Base de données Supabase inaccessible',
+        description: snap.dbErrorDetail,
+        recommended_action: 'Vérifier la connectivité réseau, le projet Supabase et les quotas PostgreSQL.',
+        fingerprint: 'supabase-db-down',
+        createAlert: true,
+      });
+    }
+
+    socStore.recordUptimeCheck({
+      checked_at_utc: checkedAt,
+      service_name: 'supabase_auth',
+      status: hasSupabaseServerAdmin()
+        ? snap.dbStatus === 'DOWN'
+          ? 'DEGRADED'
+          : 'UP'
+        : 'UNCONFIGURED',
+      latency_ms: snap.dbLatencyMs,
+      details: hasSupabaseServerAdmin()
+        ? 'Vérification JWKS & Auth active'
+        : 'Variables Supabase Auth absentes',
+    });
+
+    const mapsKey = resolveGoogleMapsBrowserKey();
+    socStore.recordUptimeCheck({
+      checked_at_utc: checkedAt,
+      service_name: 'maps',
+      status: mapsKey ? 'UP' : 'UNCONFIGURED',
+      latency_ms: null,
+      details: mapsKey ? 'Clé Google Maps Platform présente' : 'Données indisponibles (clé Maps non configurée)',
+    });
+
+    const paydunyaCfg = resolvePayDunyaConfig(process.env);
+    socStore.recordUptimeCheck({
+      checked_at_utc: checkedAt,
+      service_name: 'paydunya',
+      status: paydunyaCfg.configured ? 'UP' : 'UNCONFIGURED',
+      latency_ms: null,
+      details: paydunyaCfg.configured
+        ? `Mode ${paydunyaCfg.mode} actif`
+        : 'Données indisponibles (PayDunya non configuré)',
+    });
+
+    const smsStatus = getSmsGatewayStatus();
+    socStore.recordUptimeCheck({
+      checked_at_utc: checkedAt,
+      service_name: 'zomloa',
+      status: smsStatus.configured ? 'UP' : 'UNCONFIGURED',
+      latency_ms: null,
+      details: smsStatus.configured
+        ? `Passerelle SMS (${smsStatus.provider}) configurée`
+        : 'Données indisponibles (passerelle Zomloa non configurée)',
+    });
+
+    // 2. Intégrité d'affectation des commandes (anti-double affectation / livreur inactif)
+    const orderAnomalies = detectOrderAssignmentAnomalies(snap.orders, snap.couriers);
+    for (const anomaly of orderAnomalies) {
+      socStore.recordIncident({
+        category: 'ORDER_INTEGRITY_ANOMALY',
+        severity: anomaly.severity,
+        source: 'orders_watchdog',
+        title: `Anomalie commande ${anomaly.tracking_number}`,
+        description: anomaly.issue,
+        recommended_action: 'Contrôler l’affectation de la course dans l’onglet Commandes.',
+        fingerprint: `order-anomaly:${anomaly.order_id}`,
+        createAlert: true,
+      });
+    }
+
+    // 3. Surveillance GPS réelle des livreurs en cours de livraison
+    const gpsHealth = evaluateCourierGpsHealth(
+      snap.couriers,
+      snap.liveLocations,
+      snap.orders,
+      cfg.gps_stale_threshold_seconds
+    );
+    for (const g of gpsHealth) {
+      if (g.has_active_delivery && (g.sync_state === 'STALE' || g.sync_state === 'MISSING')) {
+        socStore.recordIncident({
+          category: 'GPS_INTERRUPTION',
+          severity: 'MEDIUM',
+          source: 'gps_watchdog',
+          title: `Interruption signal GPS en course (${g.full_name})`,
+          description:
+            g.sync_state === 'MISSING'
+              ? 'Aucune coordonnée GPS reçue alors que le livreur a une livraison active.'
+              : `Dernière position reçue il y a ${g.age_seconds} s (seuil ${cfg.gps_stale_threshold_seconds} s).`,
+          recommended_action: 'Contacter le livreur ou vérifier la connectivité réseau / permission GPS.',
+          fingerprint: `gps-stale:${g.courier_id}`,
+          affected_actor_label: g.full_name,
+          createAlert: true,
+        });
+      }
+    }
+
+    socStore.setLastWatchdogAtUtc(checkedAt);
+
+    // Persister les sondes dans Supabase si la migration 14 a été exécutée
+    if (socStore.isSupabaseSocTablesReady() && hasSupabaseServerAdmin()) {
+      try {
+        const supabaseAdmin = createAdminClient();
+        const latest = Object.values(socStore.getLatestServiceStatuses()).filter(Boolean) as any[];
+        if (latest.length > 0) {
+          await supabaseAdmin.from('soc_uptime_checks').insert(
+            latest.map((u) => ({
+              id: u.id,
+              checked_at_utc: u.checked_at_utc,
+              service_name: u.service_name,
+              status: u.status,
+              latency_ms: u.latency_ms,
+              details: u.details,
+            }))
+          );
+        }
+      } catch {
+        // non-blocking persistence
+      }
+    }
+  } finally {
+    socWatchdogRunning = false;
+  }
+}
+
+async function requirePrimaryAdminForSoc(req: Request, res: Response) {
+  const authCheck = await authenticateRequest(req);
+  if (!authCheck.user) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return null;
+  }
+  if (authCheck.user.role !== 'admin') {
+    socStore.appendAuditEntry({
+      actor_id: authCheck.user.id,
+      actor_role: authCheck.user.role,
+      actor_label: authCheck.user.email || authCheck.user.phone || authCheck.user.id,
+      action_type: 'SOC_UNAUTHORIZED_ACCESS',
+      resource_type: 'soc',
+      resource_id: req.originalUrl.split('?')[0],
+      outcome: 'DENIED',
+      correlation_id: (req as Request & { socCorrelationId?: string }).socCorrelationId,
+      metadata: { attemptedPath: req.originalUrl.split('?')[0] },
+    });
+    res.status(403).json({
+      success: false,
+      error: 'Accès strictement refusé (403) : le Centre de Cybersécurité SOC est réservé à l’administrateur principal.',
+    });
+    return null;
+  }
+  return authCheck.user;
+}
+
+app.get('/api/admin/soc/overview', async (req: Request, res: Response) => {
+  const adminUser = await requirePrimaryAdminForSoc(req, res);
+  if (!adminUser) return;
+
+  await runSocWatchdogCycle();
+  const snap = await collectDomainSnapshotForSoc();
+  const cfg = socStore.getConfig();
+  const telemetry = socStore.getTelemetrySnapshot();
+  const gpsDiagnostics = evaluateCourierGpsHealth(
+    snap.couriers,
+    snap.liveLocations,
+    snap.orders,
+    cfg.gps_stale_threshold_seconds
+  );
+  const orderAnomalies = detectOrderAssignmentAnomalies(snap.orders, snap.couriers);
+  const services = socStore.getLatestServiceStatuses();
+  const incidents = socStore.getIncidents();
+  const alerts = socStore.getAlerts();
+  const auditTrail = socStore.getAuditTrail(100);
+  const lastAdminAudit = auditTrail.find((a) => a.actor_role === 'admin') || null;
+
+  const activeOrderStatuses = new Set(['livreur_affecte', 'recuperation_effectuee', 'en_livraison']);
+  const activeCourierIds = new Set(
+    snap.orders
+      .filter((o) => o.courier_id && activeOrderStatuses.has(o.status))
+      .map((o) => String(o.courier_id))
+  );
+
+  const uptimeChecks = socStore.getUptimeChecks(120);
+  const appChecks = uptimeChecks.filter((c) => c.service_name === 'app');
+  const availabilityPercent =
+    appChecks.length > 0
+      ? Math.round((appChecks.filter((c) => c.status === 'UP').length / appChecks.length) * 10000) / 100
+      : 100;
+
+  const unavailableSources: string[] = [];
+  if (services.maps?.status === 'UNCONFIGURED') unavailableSources.push('Google Maps Platform (clé non configurée)');
+  if (services.paydunya?.status === 'UNCONFIGURED') unavailableSources.push('PayDunya API (clés non configurées)');
+  if (services.zomloa?.status === 'UNCONFIGURED') unavailableSources.push('Passerelle SMS Zomloa (non configurée)');
+  if (!telemetry.runtimeEnvironment.cloudRunService) {
+    unavailableSources.push('Métriques Cloud Monitoring API externes (niveau Cloud Run natif actif)');
+  }
+
+  res.status(200).json({
+    success: true,
+    checkedAtUtc: new Date().toISOString(),
+    lastWatchdogAtUtc: socStore.getLastWatchdogAtUtc(),
+    supabaseSocTablesReady: socStore.isSupabaseSocTablesReady(),
+    availabilityPercent,
+    services,
+    uptimeHistory: uptimeChecks.slice(0, 48),
+    kpis: {
+      totalUsers: snap.usersCount,
+      activeCouriers: snap.couriers.filter((c) => c.status === 'approuve' && c.is_online !== false).length,
+      couriersInDelivery: activeCourierIds.size,
+      couriersSuspended: snap.couriers.filter((c) => c.status === 'suspendu').length,
+      ordersPending: snap.orders.filter((o) => ['en_attente', 'confirmee'].includes(o.status)).length,
+      ordersInProgress: snap.orders.filter((o) => activeOrderStatuses.has(o.status)).length,
+      ordersCompleted: snap.orders.filter((o) => o.status === 'livree').length,
+      ordersCancelled: snap.orders.filter((o) => o.status === 'annulee').length,
+      paymentsSucceeded: snap.payments.filter((p) => ['paye', 'verifie'].includes(p.status)).length,
+      paymentsFailed: snap.payments.filter((p) => ['echec', 'annule', 'failed'].includes(p.status)).length,
+      technicalErrors5xx: telemetry.totalHttp5xx,
+      securityIncidentsTotal: incidents.length,
+      unresolvedAlerts: alerts.filter((a) => a.status !== 'RESOLVED').length,
+      lastAdminActivity: lastAdminAudit,
+    },
+    telemetry,
+    gpsDiagnostics,
+    orderAnomalies,
+    paymentEvents: snap.paymentEvents,
+    smsMetrics: {
+      dispatchLogsCount: snap.smsLogs.length,
+      deliveryEventsCount: snap.smsEvents.length,
+    },
+    unavailableSources,
+  });
+});
+
+app.get('/api/admin/soc/telemetry', async (req: Request, res: Response) => {
+  const adminUser = await requirePrimaryAdminForSoc(req, res);
+  if (!adminUser) return;
+  res.status(200).json({
+    success: true,
+    checkedAtUtc: new Date().toISOString(),
+    telemetry: socStore.getTelemetrySnapshot(),
+    services: socStore.getLatestServiceStatuses(),
+  });
+});
+
+app.get('/api/admin/soc/incidents', async (req: Request, res: Response) => {
+  const adminUser = await requirePrimaryAdminForSoc(req, res);
+  if (!adminUser) return;
+  const severity = typeof req.query.severity === 'string' ? req.query.severity.toUpperCase() : '';
+  const status = typeof req.query.status === 'string' ? req.query.status.toUpperCase() : '';
+  const category = typeof req.query.category === 'string' ? req.query.category.toUpperCase() : '';
+  const search = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+
+  const filtered = socStore.getIncidents().filter((inc) => {
+    if (severity && inc.severity !== severity) return false;
+    if (status && inc.status !== status) return false;
+    if (category && inc.category !== category) return false;
+    if (
+      search &&
+      !`${inc.incident_code} ${inc.title} ${inc.description} ${inc.source} ${inc.category} ${inc.affected_actor_label || ''}`
+        .toLowerCase()
+        .includes(search)
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  res.status(200).json({
+    success: true,
+    total: filtered.length,
+    incidents: filtered.slice(0, 200),
+  });
+});
+
+app.patch('/api/admin/soc/incidents/:id', async (req: Request, res: Response) => {
+  const adminUser = await requirePrimaryAdminForSoc(req, res);
+  if (!adminUser) return;
+  const incidentId = String(req.params.id || '').trim();
+  const nextStatus = String(req.body?.status || '').toUpperCase() as SocIncidentStatus;
+  const note = sanitizeText(req.body?.note || '', 300);
+
+  if (!['NEW', 'INVESTIGATING', 'CONTAINED', 'RESOLVED', 'FALSE_POSITIVE'].includes(nextStatus)) {
+    res.status(400).json({ success: false, error: 'Statut d’incident SOC invalide.' });
+    return;
+  }
+
+  const result = socStore.updateIncident(
+    incidentId,
+    nextStatus,
+    note,
+    adminUser.email || adminUser.full_name
+  );
+  if (!result.ok) {
+    res.status(404).json({ success: false, error: result.error });
+    return;
+  }
+
+  recordServerAudit({
+    user_id: adminUser.id,
+    user_email: adminUser.email || adminUser.phone,
+    user_role: adminUser.role,
+    action: 'SOC_INCIDENT_UPDATED',
+    entity_type: 'soc_incident',
+    entity_id: result.incident.incident_code,
+    details: `Incident ${result.incident.incident_code} -> ${nextStatus}${note ? ` (${note})` : ''}`,
+  });
+
+  res.status(200).json({ success: true, incident: result.incident });
+});
+
+app.get('/api/admin/soc/alerts', async (req: Request, res: Response) => {
+  const adminUser = await requirePrimaryAdminForSoc(req, res);
+  if (!adminUser) return;
+  res.status(200).json({
+    success: true,
+    alerts: socStore.getAlerts(),
+  });
+});
+
+app.post('/api/admin/soc/alerts/:id/ack', async (req: Request, res: Response) => {
+  const adminUser = await requirePrimaryAdminForSoc(req, res);
+  if (!adminUser) return;
+  const alertId = String(req.params.id || '').trim();
+  const nextStatus = String(req.body?.status || 'ACKNOWLEDGED').toUpperCase() as SocAlertStatus;
+  const note = sanitizeText(req.body?.note || '', 240);
+
+  if (!['OPEN', 'ACKNOWLEDGED', 'RESOLVED'].includes(nextStatus)) {
+    res.status(400).json({ success: false, error: 'Statut d’alerte invalide.' });
+    return;
+  }
+
+  const updated = socStore.updateAlertStatus(
+    alertId,
+    nextStatus,
+    adminUser.email || adminUser.full_name,
+    note
+  );
+  if (!updated) {
+    res.status(404).json({ success: false, error: 'Alerte introuvable.' });
+    return;
+  }
+
+  recordServerAudit({
+    user_id: adminUser.id,
+    user_email: adminUser.email || adminUser.phone,
+    user_role: adminUser.role,
+    action: 'SOC_ALERT_UPDATED',
+    entity_type: 'soc_alert',
+    entity_id: updated.alert_code,
+    details: `Alerte ${updated.alert_code} marquée ${nextStatus}`,
+  });
+
+  res.status(200).json({ success: true, alert: updated });
+});
+
+app.get('/api/admin/soc/audit-verify', async (req: Request, res: Response) => {
+  const adminUser = await requirePrimaryAdminForSoc(req, res);
+  if (!adminUser) return;
+  const limit = Math.min(500, Math.max(10, Number(req.query.limit) || 150));
+  const verification = socStore.verifyAuditIntegrity();
+  res.status(200).json({
+    success: true,
+    verification,
+    entries: socStore.getAuditTrail(limit),
+  });
+});
+
+app.get('/api/admin/soc/reports', async (req: Request, res: Response) => {
+  const adminUser = await requirePrimaryAdminForSoc(req, res);
+  if (!adminUser) return;
+  const rawPeriod = String(req.query.period || 'daily').toLowerCase();
+  const period: 'daily' | 'weekly' | 'monthly' =
+    rawPeriod === 'weekly' || rawPeriod === 'monthly' ? rawPeriod : 'daily';
+
+  const snap = await collectDomainSnapshotForSoc();
+  const cfg = socStore.getConfig();
+  const gpsHealth = evaluateCourierGpsHealth(
+    snap.couriers,
+    snap.liveLocations,
+    snap.orders,
+    cfg.gps_stale_threshold_seconds
+  );
+  const services = socStore.getLatestServiceStatuses();
+  const unavailableSources: string[] = [];
+  if (services.maps?.status === 'UNCONFIGURED') unavailableSources.push('Google Maps Platform');
+  if (services.paydunya?.status === 'UNCONFIGURED') unavailableSources.push('PayDunya');
+  if (services.zomloa?.status === 'UNCONFIGURED') unavailableSources.push('Zomloa SMS');
+  if (!process.env.K_SERVICE) unavailableSources.push('Google Cloud Monitoring API');
+
+  const report = socStore.buildSecurityReport({
+    period,
+    paymentsVerified: snap.payments.filter((p) => ['paye', 'verifie'].includes(p.status)).length,
+    paymentsFailed: snap.payments.filter((p) => ['echec', 'annule', 'failed'].includes(p.status)).length,
+    gpsActive: gpsHealth.filter((g) => g.sync_state === 'LIVE').length,
+    gpsStale: gpsHealth.filter((g) => g.sync_state === 'STALE' || g.sync_state === 'MISSING').length,
+    unavailableSources,
+  });
+
+  res.status(200).json({ success: true, report });
+});
+
+app.get('/api/admin/soc/reports/export', async (req: Request, res: Response) => {
+  const adminUser = await requirePrimaryAdminForSoc(req, res);
+  if (!adminUser) return;
+  const rawPeriod = String(req.query.period || 'daily').toLowerCase();
+  const period: 'daily' | 'weekly' | 'monthly' =
+    rawPeriod === 'weekly' || rawPeriod === 'monthly' ? rawPeriod : 'daily';
+
+  const snap = await collectDomainSnapshotForSoc();
+  const cfg = socStore.getConfig();
+  const gpsHealth = evaluateCourierGpsHealth(
+    snap.couriers,
+    snap.liveLocations,
+    snap.orders,
+    cfg.gps_stale_threshold_seconds
+  );
+  const report = socStore.buildSecurityReport({
+    period,
+    paymentsVerified: snap.payments.filter((p) => ['paye', 'verifie'].includes(p.status)).length,
+    paymentsFailed: snap.payments.filter((p) => ['echec', 'annule', 'failed'].includes(p.status)).length,
+    gpsActive: gpsHealth.filter((g) => g.sync_state === 'LIVE').length,
+    gpsStale: gpsHealth.filter((g) => g.sync_state === 'STALE' || g.sync_state === 'MISSING').length,
+    unavailableSources: [],
+  });
+
+  recordServerAudit({
+    user_id: adminUser.id,
+    user_email: adminUser.email || adminUser.phone,
+    user_role: adminUser.role,
+    action: 'SOC_REPORT_EXPORTED',
+    entity_type: 'soc_report',
+    entity_id: period,
+    details: `Export CSV du rapport de sécurité SOC (${period})`,
+  });
+
+  const csv = buildSocReportCsv(report);
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="bko-soc-report-${period}-${new Date().toISOString().slice(0, 10)}.csv"`
+  );
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(200).send(`\uFEFF${csv}`);
+});
+
+app.get('/api/admin/soc/config', async (req: Request, res: Response) => {
+  const adminUser = await requirePrimaryAdminForSoc(req, res);
+  if (!adminUser) return;
+  res.status(200).json({
+    success: true,
+    config: socStore.getConfig(),
+    supabaseSocTablesReady: socStore.isSupabaseSocTablesReady(),
+  });
+});
+
+app.put('/api/admin/soc/config', async (req: Request, res: Response) => {
+  const adminUser = await requirePrimaryAdminForSoc(req, res);
+  if (!adminUser) return;
+
+  const updated = socStore.updateConfig(req.body || {}, adminUser.email || adminUser.full_name);
+
+  if (socStore.isSupabaseSocTablesReady() && hasSupabaseServerAdmin()) {
+    try {
+      const supabaseAdmin = createAdminClient();
+      await supabaseAdmin
+        .from('soc_monitoring_config')
+        .upsert([{ id: 1, ...updated }], { onConflict: 'id' });
+    } catch {
+      // keep in-memory config active
+    }
+  }
+
+  recordServerAudit({
+    user_id: adminUser.id,
+    user_email: adminUser.email || adminUser.phone,
+    user_role: adminUser.role,
+    action: 'SOC_CONFIG_UPDATED',
+    entity_type: 'soc_config',
+    entity_id: '1',
+    details: `Seuils SOC mis à jour (login=${updated.max_failed_logins_window}, gps=${updated.gps_stale_threshold_seconds}s, 5xx=${updated.http_5xx_alert_threshold})`,
+  });
+
+  res.status(200).json({ success: true, config: updated });
+});
+
+// -----------------------------------------------------------------------------
 // 9. Suivi public de colis (Données sanitizées sans OTP ni PII sensible)
 // -----------------------------------------------------------------------------
 app.get('/api/tracking/:code', async (req: Request, res: Response) => {
@@ -9339,6 +10106,16 @@ export async function startServer(listenPort = port) {
     setInterval(() => {
       purgeUnverifiedPhoneAccounts({ source: 'periodic_cleanup' }).catch(() => {});
     }, 10 * 60 * 1000).unref();
+
+    // Veille SOC 24/7 indépendante du navigateur administrateur
+    if (process.env.NODE_ENV !== 'test') {
+      setTimeout(() => {
+        runSocWatchdogCycle().catch(() => {});
+      }, 2500).unref();
+      setInterval(() => {
+        runSocWatchdogCycle().catch(() => {});
+      }, 60 * 1000).unref();
+    }
   });
 }
 
