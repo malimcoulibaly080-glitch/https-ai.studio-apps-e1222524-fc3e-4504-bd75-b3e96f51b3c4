@@ -36,6 +36,9 @@ export const NotificationPanel: React.FC<NotificationPanelProps> = ({
         return <CheckCheck className="w-4 h-4 text-emerald-400" />;
       case 'paiement_recu':
         return <CreditCard className="w-4 h-4 text-emerald-400" />;
+      case 'commande_refusee':
+      case 'commande_annulee':
+        return <AlertCircle className="w-4 h-4 text-rose-400" />;
       default:
         return <AlertCircle className="w-4 h-4 text-amber-400" />;
     }

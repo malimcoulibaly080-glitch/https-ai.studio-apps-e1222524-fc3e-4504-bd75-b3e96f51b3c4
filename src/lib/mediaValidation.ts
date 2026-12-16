@@ -98,3 +98,55 @@ export function validateCourierUploadPayload(params: {
     buffer,
   };
 }
+
+const ALLOWED_ORDER_PHOTO_MIME_TYPES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
+export const MAX_ORDER_PHOTO_BYTES = 5 * 1024 * 1024;
+
+export function isSafeOrderPhotoPath(value: string, expectedUserId?: string): boolean {
+  if (!value || typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (trimmed.length > 320 || trimmed.includes('..') || trimmed.includes('\\')) return false;
+  const parts = trimmed.split('/');
+  if (parts.length !== 2) return false;
+  const [folder, file] = parts;
+  if (expectedUserId && folder !== expectedUserId) return false;
+  return /^[a-zA-Z0-9_-]{4,80}$/.test(folder) && /^[a-zA-Z0-9._-]{4,180}\.(jpg|jpeg|png|webp)$/i.test(file);
+}
+
+export function validateOrderItemPhotoPayload(dataUrl: string): {
+  ok: boolean;
+  mimeType?: string;
+  extension?: string;
+  buffer?: Buffer;
+  error?: string;
+} {
+  const raw = String(dataUrl || '').trim();
+  if (raw.toLowerCase().startsWith('data:image/svg')) {
+    return { ok: false, error: 'Les fichiers SVG ne sont pas autorisés pour les photos de colis.' };
+  }
+  const match = raw.match(/^data:([a-zA-Z0-9/+.-]+);base64,([A-Za-z0-9+/=]+)$/);
+  if (!match) {
+    return { ok: false, error: 'Format d’image invalide (data URL base64 attendue).' };
+  }
+  const mimeType = match[1].toLowerCase();
+  if (!ALLOWED_ORDER_PHOTO_MIME_TYPES.has(mimeType)) {
+    return { ok: false, error: 'Seules les photos JPG, PNG ou WebP sont acceptées.' };
+  }
+  const buffer = Buffer.from(match[2], 'base64');
+  if (buffer.byteLength === 0 || buffer.byteLength > MAX_ORDER_PHOTO_BYTES) {
+    return { ok: false, error: 'Taille photo invalide (maximum 5 Mo).' };
+  }
+  const extMap: Record<string, string> = {
+    'image/jpeg': 'jpg',
+    'image/jpg': 'jpg',
+    'image/png': 'png',
+    'image/webp': 'webp',
+  };
+  return {
+    ok: true,
+    mimeType,
+    extension: extMap[mimeType] || 'jpg',
+    buffer,
+  };
+}
+

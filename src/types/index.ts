@@ -125,6 +125,129 @@ export type PaymentMethod = 'especes' | 'orange_money';
 
 export type PaymentStatus = 'en_attente' | 'paye' | 'echoue' | 'rembourse';
 
+export type OrderDeliveryMode = 'immediate' | 'scheduled';
+
+export type OrderComplianceStatus = 'pending_review' | 'approved' | 'flagged' | 'rejected';
+
+export interface ItemCategory {
+  id: string;
+  slug: string;
+  label: string;
+  description: string;
+  icon_key: string;
+  sort_order: number;
+  requires_inspection: boolean;
+  is_active: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export type ProhibitedSeverity = 'bloquant' | 'inspection_requise';
+
+export interface ProhibitedItem {
+  id: string;
+  title: string;
+  category_reason: string;
+  severity: ProhibitedSeverity;
+  keywords: string[];
+  description: string;
+  is_active: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface OrderItemDimensionsCm {
+  length_cm?: number;
+  width_cm?: number;
+  height_cm?: number;
+}
+
+export interface OrderItemInput {
+  id?: string;
+  category_id?: string | null;
+  category_label: string;
+  is_custom_item: boolean;
+  custom_item_name?: string;
+  item_name: string;
+  quantity: number;
+  description: string;
+  weight_kg: number;
+  length_cm?: number;
+  width_cm?: number;
+  height_cm?: number;
+  courier_notes?: string;
+  photo_paths: string[];
+}
+
+export interface OrderItemRecord extends OrderItemInput {
+  id: string;
+  order_id: string;
+  created_at: string;
+}
+
+export interface DeliverySlot {
+  id: string;
+  slot_date: string; // YYYY-MM-DD (UTC+0 Bamako)
+  start_time: string; // HH:MM or HH:MM:SS
+  end_time: string;
+  start_at_utc: string;
+  end_at_utc: string;
+  label: string;
+  max_capacity: number;
+  booked_count: number;
+  is_active: boolean;
+  created_by?: string;
+  created_at?: string;
+  // Champs dynamiques calculés par le serveur selon disponibilités réelles des livreurs
+  available_couriers_count?: number;
+  remaining_capacity?: number;
+  is_bookable?: boolean;
+  unavailable_reason?: string;
+}
+
+export interface CourierAvailabilityWindow {
+  id: string;
+  courier_id: string;
+  slot_date: string;
+  start_time: string;
+  end_time: string;
+  start_at_utc: string;
+  end_at_utc: string;
+  is_available: boolean;
+  notes?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface OrderMissionRefusal {
+  id: string;
+  order_id: string;
+  courier_id: string;
+  reason: string;
+  created_at: string;
+}
+
+export interface PriceBreakdownLine {
+  code: string;
+  label: string;
+  amount_fcfa: number;
+}
+
+export interface PriceBreakdown {
+  configured: boolean;
+  rule_id?: string;
+  rule_name?: string;
+  distance_km: number;
+  total_weight_kg: number;
+  total_volume_cm3: number;
+  delivery_mode: OrderDeliveryMode;
+  crosses_river: boolean;
+  is_peripherie: boolean;
+  lines: PriceBreakdownLine[];
+  total_fcfa: number;
+  missing_reason?: string;
+}
+
 export interface Order {
   id: string;
   tracking_number: string; // e.g. BKO-2026-1042
@@ -139,6 +262,7 @@ export interface Order {
   pickup_address: string;
   pickup_contact_name: string;
   pickup_contact_phone: string;
+  pickup_instructions?: string;
   pickup_lat?: number;
   pickup_lng?: number;
 
@@ -148,6 +272,7 @@ export interface Order {
   delivery_address: string;
   delivery_contact_name: string;
   delivery_contact_phone: string;
+  delivery_instructions?: string;
   delivery_lat?: number;
   delivery_lng?: number;
 
@@ -157,9 +282,30 @@ export interface Order {
   ride_vehicle_preference?: TaxiVehiclePreference;
   parcel_description: string;
   parcel_weight_kg?: number;
+  declared_total_weight_kg?: number;
+  declared_dimensions_cm?: OrderItemDimensionsCm;
   parcel_value_fcfa?: number; // Valeur marchande déclarée
   delivery_fee_fcfa: number; // Prix de livraison en FCFA
+  price_breakdown?: PriceBreakdown;
   cod_amount_fcfa?: number; // Cash On Delivery / Montant à encaisser pour le vendeur
+  items?: OrderItemRecord[];
+
+  // Planification (Immédiate vs Programmée UTC+0 Mali)
+  delivery_mode?: OrderDeliveryMode;
+  scheduled_date?: string;
+  scheduled_slot_id?: string | null;
+  scheduled_start_at?: string;
+  scheduled_end_at?: string;
+
+  // Sécurité & Conformité
+  compliance_status?: OrderComplianceStatus;
+  compliance_flags?: string[];
+  compliance_reviewed_by?: string;
+  compliance_reviewed_at?: string;
+  rejection_reason?: string;
+  cancelled_by?: string;
+  cancellation_reason?: string;
+  idempotency_key?: string;
 
   // Livreur affecté
   courier_id?: string;
@@ -225,10 +371,20 @@ export interface DeliveryPricingRule {
   id: string;
   name: string;
   base_fee_fcfa: number;
+  price_per_km_fcfa?: number;
   river_crossing_fee_fcfa: number; // Traversée Pont des Martyrs, Pont du Roi Fahd ou 3ème Pont
   extra_weight_per_kg_fcfa: number;
+  free_weight_kg?: number;
   peripherie_extra_fcfa: number;
+  volume_surcharge_fcfa?: number;
+  volume_threshold_cm3?: number;
+  immediate_fee_fcfa?: number;
+  scheduled_fee_fcfa?: number;
+  extra_service_fee_fcfa?: number;
+  min_order_fee_fcfa?: number;
+  pricing_configured_by_admin?: boolean;
   is_active: boolean;
+  updated_at?: string;
 }
 
 export type ExpenseCategory = 
@@ -257,6 +413,8 @@ export type NotificationType =
   | 'commande_affectee' 
   | 'statut_change' 
   | 'livraison_terminee' 
+  | 'commande_refusee'
+  | 'commande_annulee'
   | 'paiement_recu' 
   | 'livreur_inscription' 
   | 'livreur_valide' 

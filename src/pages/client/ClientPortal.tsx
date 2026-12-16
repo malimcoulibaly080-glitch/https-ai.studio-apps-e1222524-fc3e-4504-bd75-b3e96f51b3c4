@@ -51,8 +51,25 @@ import {
   Car,
   Bike,
   Users,
+  Calendar,
+  ShieldAlert,
+  Ban,
 } from 'lucide-react';
-import { Order, OrderServiceType, TaxiVehiclePreference } from '../../types';
+import {
+  DeliverySlot,
+  Order,
+  OrderDeliveryMode,
+  OrderItemInput,
+  OrderServiceType,
+  TaxiVehiclePreference,
+} from '../../types';
+import { CustomParcelBuilder } from '../../components/orders/CustomParcelBuilder';
+import { ScheduleSelector } from '../../components/orders/ScheduleSelector';
+import { OrderPhotosViewer } from '../../components/orders/OrderPhotosViewer';
+import { evaluateItemsSafety, summarizeOrderItems } from '../../lib/dispatchCatalog';
+import { calculateRealOrderQuote } from '../../lib/pricingEngine';
+import { formatMaliDateISO } from '../../lib/scheduling';
+import { generateUuid } from '../../lib/supabase';
 
 const QUICK_PARCEL_SERVICES: {
   id: string;
@@ -145,9 +162,14 @@ export const ClientPortal: React.FC = () => {
     orders,
     savedAddresses,
     liveLocationsByCourierId,
+    pricingRule,
+    pricingConfigured,
+    itemCategories,
+    prohibitedItems,
     addSavedAddress,
     deleteSavedAddress,
     createOrder,
+    cancelOrder,
   } = useData();
 
   const [activeTab, setActiveTab] = useState<'create' | 'orders' | 'addresses' | 'profile'>('create');
@@ -166,6 +188,7 @@ export const ClientPortal: React.FC = () => {
   const [pickupAddress, setPickupAddress] = useState('');
   const [pickupName, setPickupName] = useState(currentUser?.full_name || '');
   const [pickupPhone, setPickupPhone] = useState(currentUser?.phone || '');
+  const [pickupInstructions, setPickupInstructions] = useState('');
   const [pickupLat, setPickupLat] = useState<number | undefined>(undefined);
   const [pickupLng, setPickupLng] = useState<number | undefined>(undefined);
 
@@ -174,6 +197,7 @@ export const ClientPortal: React.FC = () => {
   const [deliveryAddress, setDeliveryAddress] = useState('');
   const [deliveryName, setDeliveryName] = useState('');
   const [deliveryPhone, setDeliveryPhone] = useState('');
+  const [deliveryInstructions, setDeliveryInstructions] = useState('');
   const [deliveryLat, setDeliveryLat] = useState<number | undefined>(undefined);
   const [deliveryLng, setDeliveryLng] = useState<number | undefined>(undefined);
 
@@ -182,6 +206,17 @@ export const ClientPortal: React.FC = () => {
   const [gpsStatusBanner, setGpsStatusBanner] = useState<string | null>(null);
   const [showOrderFormMapPreview, setShowOrderFormMapPreview] = useState(false);
   const [liveRouteCalc, setLiveRouteCalc] = useState<{ distanceKm: number; durationMin: number } | null>(null);
+
+  // Module 1, 3, 5: Custom items, photos, schedule, compliance acknowledgement & idempotency
+  const [customItems, setCustomItems] = useState<OrderItemInput[]>([]);
+  const [photoPreviewMap, setPhotoPreviewMap] = useState<Record<string, string>>({});
+  const [complianceAcknowledged, setComplianceAcknowledged] = useState(false);
+  const [deliveryMode, setDeliveryMode] = useState<OrderDeliveryMode>('immediate');
+  const [scheduledDate, setScheduledDate] = useState<string>(() => formatMaliDateISO());
+  const [selectedSlotId, setSelectedSlotId] = useState<string | null>(null);
+  const [availableSlotsForDate, setAvailableSlotsForDate] = useState<DeliverySlot[]>([]);
+  const [idempotencyKey, setIdempotencyKey] = useState<string>(() => generateUuid());
+  const [cancellingOrderId, setCancellingOrderId] = useState<string | null>(null);
 
   const [parcelDesc, setParcelDesc] = useState('');
   const [parcelWeight, setParcelWeight] = useState(1);
@@ -269,15 +304,34 @@ export const ClientPortal: React.FC = () => {
     reportQuotaExceeded,
   ]);
 
-  // Live estimation: price (FCFA) + distance (km) & duration (min)
+  // Live estimation: real admin-configured quote (never invent fake parcel tariff!)
   const isTaxiMode = serviceType === 'transport_taxi';
-  const estimatedPrice = isTaxiMode
-    ? estimateBamakoTaxiFee(pickupCommune, deliveryCommune, passengerCount, taxiVehicle)
-    : estimateBamakoDeliveryFee(pickupCommune as any, deliveryCommune as any, parcelWeight);
   const baseRouteEstimate = estimateBamakoDistanceAndDuration(pickupCommune, deliveryCommune);
   const routeEstimate = liveRouteCalc
     ? { ...baseRouteEstimate, distanceKm: liveRouteCalc.distanceKm, durationMin: liveRouteCalc.durationMin }
     : baseRouteEstimate;
+
+  const customItemsSummary = summarizeOrderItems(customItems);
+  const itemsSafety = evaluateItemsSafety(customItems, prohibitedItems, itemCategories);
+  const effectiveParcelWeightKg = customItems.length > 0 ? customItemsSummary.totalWeightKg : Number(parcelWeight || 1);
+
+  const realQuote = calculateRealOrderQuote({
+    rule: pricingConfigured ? pricingRule : null,
+    pickupCommune,
+    deliveryCommune,
+    distanceKm: routeEstimate.distanceKm,
+    totalWeightKg: effectiveParcelWeightKg,
+    totalVolumeCm3: customItemsSummary.totalVolumeCm3,
+    deliveryMode: isTaxiMode ? 'immediate' : deliveryMode,
+  });
+
+  const estimatedPrice = isTaxiMode
+    ? estimateBamakoTaxiFee(pickupCommune, deliveryCommune, passengerCount, taxiVehicle)
+    : realQuote.configured
+    ? realQuote.total_fcfa
+    : 0;
+
+  const selectedSlot = availableSlotsForDate.find((s) => s.id === selectedSlotId) || null;
 
   const handleUseMyGpsForPickup = async () => {
     setGpsStatusBanner(null);
@@ -383,9 +437,41 @@ export const ClientPortal: React.FC = () => {
         setFormError('Veuillez renseigner votre nom, téléphone, point de départ et destination.');
         return;
       }
-    } else if (!pickupName || !pickupPhone || !deliveryName || !deliveryPhone || !parcelDesc) {
-      setFormError('Veuillez renseigner tous les champs obligatoires (*).');
-      return;
+    } else {
+      if (!pickupName || !pickupPhone || !deliveryName || !deliveryPhone || !pickupQuartier || !deliveryQuartier) {
+        setFormError('Veuillez renseigner les coordonnées complètes de l’expéditeur et du destinataire (*).');
+        return;
+      }
+      if (!pricingConfigured || !realQuote.configured) {
+        setFormError(
+          'Les tarifs officiels de livraison ne sont pas encore configurés par l’administrateur. Impossible de valider une commande sans grille tarifaire réelle.'
+        );
+        return;
+      }
+      if (customItems.length === 0) {
+        setFormError('Veuillez ajouter au moins un article dans votre panier d’expédition (Module 1).');
+        return;
+      }
+      if (!itemsSafety.allowed) {
+        setFormError(
+          'Votre panier contient un article interdit ou dangereux. Veuillez le retirer avant de confirmer.'
+        );
+        return;
+      }
+      if (!complianceAcknowledged) {
+        setFormError(
+          'Veuillez prendre connaissance et accepter l’avertissement de conformité des marchandises.'
+        );
+        return;
+      }
+      if (deliveryMode === 'scheduled') {
+        if (!selectedSlotId || !selectedSlot || !selectedSlot.is_bookable) {
+          setFormError(
+            'Veuillez sélectionner un créneau de livraison programmée réellement disponible (heure du Mali UTC+0).'
+          );
+          return;
+        }
+      }
     }
 
     setIsSubmitting(true);
@@ -395,11 +481,12 @@ export const ClientPortal: React.FC = () => {
     const effectivePassengers = isTaxiMode ? Math.min(maxTaxiPassengers, Math.max(1, passengerCount)) : 1;
     const effectiveDeliveryName = deliveryName.trim() || (isTaxiMode ? pickupName.trim() : '');
     const effectiveDeliveryPhone = deliveryPhone.trim() || (isTaxiMode ? pickupPhone.trim() : '');
-    const effectiveDescription =
-      parcelDesc.trim() ||
-      (isTaxiMode
-        ? `Course ${TAXI_VEHICLE_LABELS[taxiVehicle]} · ${effectivePassengers} passager${effectivePassengers > 1 ? 's' : ''}`
-        : '');
+    const effectiveDescription = isTaxiMode
+      ? parcelDesc.trim() ||
+        `Course ${TAXI_VEHICLE_LABELS[taxiVehicle]} · ${effectivePassengers} passager${
+          effectivePassengers > 1 ? 's' : ''
+        }`
+      : customItemsSummary.summaryText || parcelDesc.trim();
 
     try {
       const created = await createOrder({
@@ -411,6 +498,7 @@ export const ClientPortal: React.FC = () => {
         pickup_address: pickupAddress || 'Non spécifié',
         pickup_contact_name: pickupName,
         pickup_contact_phone: pickupPhone,
+        pickup_instructions: pickupInstructions.trim() || undefined,
         pickup_lat: pickupLat,
         pickup_lng: pickupLng,
         delivery_commune: deliveryCommune,
@@ -418,6 +506,7 @@ export const ClientPortal: React.FC = () => {
         delivery_address: deliveryAddress || 'Non spécifié',
         delivery_contact_name: effectiveDeliveryName,
         delivery_contact_phone: effectiveDeliveryPhone,
+        delivery_instructions: deliveryInstructions.trim() || undefined,
         delivery_lat: deliveryLat,
         delivery_lng: deliveryLng,
         estimated_distance_km: routeEstimate.distanceKm,
@@ -428,23 +517,35 @@ export const ClientPortal: React.FC = () => {
               passenger_count: effectivePassengers,
               ride_vehicle_preference: taxiVehicle,
             }
-          : {}),
+          : {
+              items: customItems,
+              delivery_mode: deliveryMode,
+              scheduled_date: deliveryMode === 'scheduled' ? scheduledDate : undefined,
+              scheduled_slot_id: deliveryMode === 'scheduled' ? selectedSlotId : null,
+            }),
         parcel_description: effectiveDescription,
-        parcel_weight_kg: isTaxiMode ? 1 : Number(parcelWeight),
+        parcel_weight_kg: isTaxiMode ? 1 : effectiveParcelWeightKg,
         delivery_fee_fcfa: estimatedPrice,
         cod_amount_fcfa: isTaxiMode ? 0 : Number(codAmount),
         payment_method: 'especes',
         payment_provider: 'cash',
+        idempotency_key: idempotencyKey,
       });
 
       setOrderCreatedBanner(created);
 
       setParcelDesc('');
+      setCustomItems([]);
+      setComplianceAcknowledged(false);
+      setSelectedSlotId(null);
+      setPickupInstructions('');
+      setDeliveryInstructions('');
       setDeliveryName('');
       setDeliveryPhone('');
       setDeliveryAddress('');
       setDeliveryLat(undefined);
       setDeliveryLng(undefined);
+      setIdempotencyKey(generateUuid());
       setActiveTab('orders');
     } catch (err: any) {
       setFormError(`Erreur lors de la création de la course : ${err.message}`);
@@ -487,8 +588,23 @@ export const ClientPortal: React.FC = () => {
   const handleSelectQuickService = (service: (typeof QUICK_PARCEL_SERVICES)[number]) => {
     setServiceType('livraison');
     setParcelWeight(service.weightKg);
-    if (!parcelDesc.trim() || QUICK_PARCEL_SERVICES.some((s) => s.defaultDesc === parcelDesc.trim())) {
-      setParcelDesc(service.defaultDesc);
+    const matchingCat =
+      itemCategories.find((c) => c.slug === 'documents-dossiers' && service.id === 'pli') ||
+      itemCategories.find((c) => c.slug === 'achats-marchandises' && service.id === 'boutique') ||
+      itemCategories.find((c) => c.slug === 'colis-paquets');
+    if (customItems.length === 0) {
+      setCustomItems([
+        {
+          category_id: matchingCat?.id || null,
+          category_label: matchingCat?.label || 'Colis et paquets',
+          is_custom_item: false,
+          item_name: service.label,
+          quantity: 1,
+          description: service.defaultDesc,
+          weight_kg: service.weightKg,
+          photo_paths: [],
+        },
+      ]);
     }
   };
 
@@ -947,10 +1063,10 @@ export const ClientPortal: React.FC = () => {
                 <div className="lg:hidden rounded-2xl bg-zinc-950 text-white px-4 py-3 flex items-center justify-between gap-3">
                   <div>
                     <span className="text-[10px] font-bold uppercase tracking-wider text-[#FF4D00] block">
-                      Tarif estimé
+                      {isTaxiMode ? 'Tarif Taxi estimé' : 'Tarif réel calculé'}
                     </span>
                     <span className="text-lg font-black font-mono tabular-nums text-white">
-                      {formatFCFA(estimatedPrice)}
+                      {!isTaxiMode && !pricingConfigured ? 'Non configuré' : formatFCFA(estimatedPrice)}
                     </span>
                   </div>
                   <div className="text-right text-xs">
@@ -962,6 +1078,21 @@ export const ClientPortal: React.FC = () => {
                     </span>
                   </div>
                 </div>
+
+                {!isTaxiMode && !pricingConfigured && (
+                  <div
+                    role="alert"
+                    className="p-4 bg-amber-50 border border-amber-300 rounded-2xl text-amber-900 text-xs space-y-1"
+                  >
+                    <div className="font-extrabold flex items-center gap-2 text-amber-800">
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                      Tarification officielle non encore configurée
+                    </div>
+                    <p>
+                      Aucun tarif fictif n’est affiché : demandez à l’administrateur de configurer les règles tarifaires réelles dans <strong>Administration &gt; Paramètres</strong>.
+                    </p>
+                  </div>
+                )}
 
                 {formError && (
                   <div
@@ -1119,6 +1250,21 @@ export const ClientPortal: React.FC = () => {
                       />
                     </div>
                   </div>
+
+                  {!isTaxiMode && (
+                    <div>
+                      <label className="text-xs font-bold text-zinc-700 block mb-1.5">
+                        Instructions de récupération pour le livreur
+                      </label>
+                      <input
+                        type="text"
+                        value={pickupInstructions}
+                        onChange={(e) => setPickupInstructions(e.target.value)}
+                        placeholder="Ex: Appeler à l’arrivée au portail, demander M. Koné à l’accueil..."
+                        className="w-full min-h-[42px] px-3.5 py-2 bg-zinc-50 border border-zinc-300 rounded-xl text-zinc-950 placeholder:text-zinc-400 text-xs focus:bg-white focus:border-[#FF4D00] outline-hidden transition"
+                      />
+                    </div>
+                  )}
                 </div>
 
                 {/* Section 2: Point de Livraison */}
@@ -1243,6 +1389,21 @@ export const ClientPortal: React.FC = () => {
                       />
                     </div>
                   </div>
+
+                  {!isTaxiMode && (
+                    <div>
+                      <label className="text-xs font-bold text-zinc-700 block mb-1.5">
+                        Instructions de livraison au destinataire
+                      </label>
+                      <input
+                        type="text"
+                        value={deliveryInstructions}
+                        onChange={(e) => setDeliveryInstructions(e.target.value)}
+                        placeholder="Ex: Remettre en main propre uniquement contre code OTP..."
+                        className="w-full min-h-[42px] px-3.5 py-2 bg-zinc-50 border border-zinc-300 rounded-xl text-zinc-950 placeholder:text-zinc-400 text-xs focus:bg-white focus:border-[#FF4D00] outline-hidden transition"
+                      />
+                    </div>
+                  )}
                 </div>
 
                 {/* Section 3: Détails Colis OU Véhicule & Passagers Taxi */}
@@ -1345,37 +1506,42 @@ export const ClientPortal: React.FC = () => {
                       </div>
                     </>
                   ) : (
-                    <>
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-                        <div className="sm:col-span-2">
-                          <label className="text-xs font-bold text-zinc-700 block mb-1.5">
-                            Description du colis *
-                          </label>
-                          <input
-                            type="text"
-                            required
-                            value={parcelDesc}
-                            onChange={(e) => setParcelDesc(e.target.value)}
-                            placeholder="Ex: Robe sous pli scellé, Médicaments, Pièces..."
-                            className="w-full min-h-[44px] px-3.5 py-2.5 bg-zinc-50 border border-zinc-300 rounded-xl text-zinc-950 placeholder:text-zinc-400 text-sm focus:bg-white focus:border-[#FF4D00] focus:ring-2 focus:ring-[#FF4D00]/15 outline-hidden transition"
-                          />
+                    <div className="space-y-5">
+                      <CustomParcelBuilder
+                        items={customItems}
+                        onChangeItems={setCustomItems}
+                        safety={itemsSafety}
+                        complianceAcknowledged={complianceAcknowledged}
+                        onToggleComplianceAcknowledged={setComplianceAcknowledged}
+                        photoPreviewMap={photoPreviewMap}
+                        onAddPhotoPreview={(path, url) =>
+                          setPhotoPreviewMap((prev) => ({ ...prev, [path]: url }))
+                        }
+                      />
+
+                      {/* Section 4: Livraison Immédiate ou Programmée (Mali UTC+0) */}
+                      <div className="space-y-3 pt-4 border-t border-zinc-200">
+                        <div className="flex items-center gap-2">
+                          <span className="w-6 h-6 rounded-lg bg-[#FF4D00] text-white text-xs font-black flex items-center justify-center">
+                            4
+                          </span>
+                          <h3 className="text-xs font-extrabold uppercase tracking-wider text-zinc-900">
+                            Mode de Livraison (Immédiate ou Programmée · UTC+0 Mali)
+                          </h3>
                         </div>
-                        <div>
-                          <label className="text-xs font-bold text-zinc-700 block mb-1.5">
-                            Poids approx. (kg)
-                          </label>
-                          <input
-                            type="number"
-                            min="0.5"
-                            step="0.5"
-                            value={parcelWeight}
-                            onChange={(e) => setParcelWeight(Number(e.target.value))}
-                            className="w-full min-h-[44px] px-3.5 py-2.5 bg-zinc-50 border border-zinc-300 rounded-xl text-zinc-950 text-sm focus:bg-white focus:border-[#FF4D00] outline-hidden font-mono tabular-nums transition"
-                          />
-                        </div>
+
+                        <ScheduleSelector
+                          deliveryMode={deliveryMode}
+                          onChangeDeliveryMode={setDeliveryMode}
+                          selectedDate={scheduledDate}
+                          onChangeDate={setScheduledDate}
+                          selectedSlotId={selectedSlotId}
+                          onChangeSlotId={setSelectedSlotId}
+                          onSlotsLoaded={setAvailableSlotsForDate}
+                        />
                       </div>
 
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-2 border-t border-zinc-200">
                         <div>
                           <label className="text-xs font-bold text-zinc-700 block mb-1.5">
                             Montant à encaisser (COD vendeur)
@@ -1401,21 +1567,21 @@ export const ClientPortal: React.FC = () => {
                           </div>
                         </div>
                       </div>
-                    </>
+                    </div>
                   )}
                 </div>
               </div>
 
-              {/* Right 5 Columns: Obsidian Black Sticky Route Summary, Live Map & Primary Submit CTA */}
+              {/* Right 5 Columns: Obsidian Black Sticky Route Summary, Real Price Breakdown, Live Map & Primary Submit CTA */}
               <div className="lg:col-span-5 lg:sticky lg:top-24 space-y-4">
                 <div className="rounded-3xl bg-zinc-950 text-white border border-zinc-800 p-5 sm:p-6 shadow-2xl space-y-5">
                   <div className="flex items-center justify-between border-b border-zinc-800 pb-4">
                     <div>
                       <span className="text-[11px] font-bold uppercase tracking-widest text-[#FF4D00]">
-                        {isTaxiMode ? 'Course Taxi Estimée' : 'Devis Instantané'}
+                        {isTaxiMode ? 'Course Taxi Estimée' : 'Tarification Réelle'}
                       </span>
                       <div className="text-2xl sm:text-3xl font-black tracking-tight font-mono tabular-nums text-white mt-0.5">
-                        {formatFCFA(estimatedPrice)}
+                        {!isTaxiMode && !pricingConfigured ? 'À configurer' : formatFCFA(estimatedPrice)}
                       </div>
                     </div>
                     <div className="text-right">
@@ -1460,10 +1626,45 @@ export const ClientPortal: React.FC = () => {
                       <span className="font-mono text-zinc-200 font-semibold tabular-nums">
                         {isTaxiMode
                           ? `${passengerCount} pass. · ${TAXI_VEHICLE_LABELS[taxiVehicle]}`
-                          : `${parcelWeight} kg`}
+                          : `${customItemsSummary.totalQuantity || 0} art. · ${effectiveParcelWeightKg} kg`}
                       </span>
                     </div>
                   </div>
+
+                  {/* Real Itemized Price Breakdown (Module 4) + Schedule Summary */}
+                  {!isTaxiMode && (
+                    <div className="rounded-2xl bg-zinc-900/80 border border-zinc-800 p-4 space-y-2.5 text-xs">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
+                          Détail du tarif configuré
+                        </span>
+                        <span className="font-mono text-[11px] text-[#FF4D00] font-bold">
+                          {deliveryMode === 'scheduled'
+                            ? selectedSlot
+                              ? `${scheduledDate} · ${selectedSlot.label}`
+                              : `Programmé (${scheduledDate})`
+                            : 'Immédiate'}
+                        </span>
+                      </div>
+
+                      {realQuote.configured ? (
+                        <div className="space-y-1.5 pt-1 border-t border-zinc-800">
+                          {realQuote.lines.map((l) => (
+                            <div key={l.code} className="flex items-center justify-between text-[11px] text-zinc-300">
+                              <span className="truncate pr-2">{l.label}</span>
+                              <span className="font-mono font-bold tabular-nums text-white shrink-0">
+                                {formatFCFA(l.amount_fcfa)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-amber-300 leading-relaxed pt-1 border-t border-zinc-800">
+                          {realQuote.missing_reason}
+                        </p>
+                      )}
+                    </div>
+                  )}
 
                   {/* Live Map Preview Toggle */}
                   <div className="space-y-3">
@@ -1512,7 +1713,10 @@ export const ClientPortal: React.FC = () => {
                   {/* Primary Submit CTA (>= 48px height, tactile press feedback) */}
                   <button
                     type="submit"
-                    disabled={isSubmitting}
+                    disabled={
+                      isSubmitting ||
+                      (!isTaxiMode && (!pricingConfigured || customItems.length === 0 || !itemsSafety.allowed))
+                    }
                     className="w-full min-h-[52px] px-6 py-3.5 bg-[#FF4D00] hover:bg-orange-500 disabled:opacity-50 text-white text-sm font-extrabold rounded-2xl shadow-lg shadow-orange-950/50 transition-all active:scale-[0.98] flex items-center justify-center gap-2"
                   >
                     {isSubmitting ? (
@@ -1523,7 +1727,9 @@ export const ClientPortal: React.FC = () => {
                     ) : (
                       <>
                         <span>{isTaxiMode ? 'Réserver le Taxi' : 'Confirmer & Commander'}</span>
-                        <span className="font-mono tabular-nums">· {formatFCFA(estimatedPrice)}</span>
+                        {(isTaxiMode || pricingConfigured) && (
+                          <span className="font-mono tabular-nums">· {formatFCFA(estimatedPrice)}</span>
+                        )}
                         <ArrowRight className="w-4 h-4" />
                       </>
                     )}
@@ -1859,6 +2065,103 @@ export const ClientPortal: React.FC = () => {
                           )}
                         </div>
                       </div>
+
+                      {/* Scheduled Delivery, Compliance Status & Rejection Reason */}
+                      {(!ordInfo.isTaxi && (ord.delivery_mode === 'scheduled' || ord.compliance_status === 'flagged' || ord.compliance_status === 'rejected' || ord.rejection_reason)) && (
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          {ord.delivery_mode === 'scheduled' && ord.scheduled_date && (
+                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-orange-50 text-[#FF4D00] border border-orange-200 font-bold">
+                              <Calendar className="w-3.5 h-3.5" />
+                              Programmé : {ord.scheduled_date}
+                              {ord.scheduled_start_at && ord.scheduled_end_at
+                                ? ` · ${new Date(ord.scheduled_start_at).toISOString().slice(11, 16)}-${new Date(
+                                    ord.scheduled_end_at
+                                  )
+                                    .toISOString()
+                                    .slice(11, 16)} UTC+0`
+                                : ''}
+                            </span>
+                          )}
+                          {ord.compliance_status === 'flagged' && (
+                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50 text-amber-800 border border-amber-200 font-bold">
+                              <ShieldAlert className="w-3.5 h-3.5" /> En cours de contrôle conformité
+                            </span>
+                          )}
+                          {ord.compliance_status === 'rejected' && (
+                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 font-bold">
+                              <Ban className="w-3.5 h-3.5" /> Refusée : {ord.rejection_reason || 'Non conforme'}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Custom Items + Instructions + Signed Photos */}
+                      {!ordInfo.isTaxi && Array.isArray(ord.items) && ord.items.length > 0 && (
+                        <div className="p-3.5 rounded-2xl bg-zinc-50 border border-zinc-200 space-y-2.5 text-xs">
+                          <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-zinc-500">
+                            <span>Articles déclarés ({ord.items.length})</span>
+                            {ord.declared_total_weight_kg && (
+                              <span className="font-mono text-zinc-700">{ord.declared_total_weight_kg} kg total</span>
+                            )}
+                          </div>
+                          <div className="space-y-1.5">
+                            {ord.items.map((it, idx) => (
+                              <div key={it.id || idx} className="flex flex-wrap items-baseline justify-between gap-2 text-zinc-800">
+                                <span>
+                                  <strong>
+                                    {it.quantity}×{' '}
+                                    {it.is_custom_item && it.custom_item_name ? it.custom_item_name : it.item_name}
+                                  </strong>{' '}
+                                  <span className="text-zinc-500">({it.category_label})</span> — {it.description}
+                                </span>
+                                <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
+                                  {it.weight_kg} kg
+                                  {it.length_cm && it.width_cm && it.height_cm
+                                    ? ` · ${it.length_cm}×${it.width_cm}×${it.height_cm} cm`
+                                    : ''}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                          <OrderPhotosViewer orderId={ord.id} items={ord.items} localPreviewMap={photoPreviewMap} />
+                        </div>
+                      )}
+
+                      {(ord.pickup_instructions || ord.delivery_instructions) && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] text-zinc-600">
+                          {ord.pickup_instructions && (
+                            <div className="px-3 py-2 rounded-xl bg-zinc-50 border border-zinc-200">
+                              <strong className="text-zinc-800">Note ramassage :</strong> {ord.pickup_instructions}
+                            </div>
+                          )}
+                          {ord.delivery_instructions && (
+                            <div className="px-3 py-2 rounded-xl bg-zinc-50 border border-zinc-200">
+                              <strong className="text-zinc-800">Note livraison :</strong> {ord.delivery_instructions}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {['en_attente', 'confirmee'].includes(ord.status) && (
+                        <div className="flex justify-end">
+                          <button
+                            type="button"
+                            disabled={cancellingOrderId === ord.id}
+                            onClick={async () => {
+                              setCancellingOrderId(ord.id);
+                              try {
+                                await cancelOrder(ord.id, 'Annulée par le client');
+                              } finally {
+                                setCancellingOrderId(null);
+                              }
+                            }}
+                            className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold transition disabled:opacity-50"
+                          >
+                            <Ban className="w-3.5 h-3.5" />
+                            {cancellingOrderId === ord.id ? 'Annulation...' : 'Annuler la commande'}
+                          </button>
+                        </div>
+                      )}
 
                       {/* Expandable Live GPS Route & Courier Tracking Map */}
                       {isMapExpanded && (() => {

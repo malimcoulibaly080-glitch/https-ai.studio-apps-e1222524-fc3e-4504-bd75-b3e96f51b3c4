@@ -35,6 +35,29 @@ import {
   parseBkoSessionTokenClaimsUnsafe,
   inspectClientAuthToken,
 } from './security';
+import {
+  DEFAULT_ITEM_CATEGORIES,
+  DEFAULT_PROHIBITED_ITEMS,
+  filterItemCategories,
+  evaluateItemsSafety,
+  sanitizeOrderItemsInput,
+  summarizeOrderItems,
+} from './dispatchCatalog';
+import {
+  formatMaliDateISO,
+  getMaliNowParts,
+  parseMaliSlotBoundsUtc,
+  computeRealSlotAvailability,
+  countImmediateOnlineCouriers,
+} from './scheduling';
+import {
+  isPricingRuleConfigured,
+  calculateRealOrderQuote,
+} from './pricingEngine';
+import {
+  isSafeOrderPhotoPath,
+  validateOrderItemPhotoPayload,
+} from './mediaValidation';
 
 test('formatFCFA formats amounts cleanly with Mali currency symbol', () => {
   assert.match(formatFCFA(1500), /1.*500 FCFA/);
@@ -1588,5 +1611,256 @@ test('inspectClientAuthToken detects expired tokens and cross-tab user mismatche
   assert.equal(okJwt.usable, true);
   assert.equal(okJwt.expired, false);
 });
+
+test('dispatchCatalog filters categories accent-insensitively, validates multi-items and detects prohibited or flagged cargo', () => {
+  const phones = filterItemCategories(DEFAULT_ITEM_CATEGORIES, 'telephone');
+  assert.equal(phones.length, 1);
+  assert.equal(phones[0].slug, 'telephones-accessoires');
+
+  const multi = sanitizeOrderItemsInput(
+    [
+      {
+        category_id: 'cat-documents-dossiers',
+        category_label: 'Documents et dossiers',
+        is_custom_item: false,
+        item_name: 'Contrats notariés',
+        quantity: 2,
+        description: 'Chemise cartonnée scellée',
+        weight_kg: 0.75,
+        length_cm: 35,
+        width_cm: 25,
+        height_cm: 4,
+        courier_notes: 'Ne pas plier',
+        photo_paths: ['usr_1/doc.png'],
+      },
+      {
+        is_custom_item: true,
+        custom_item_name: 'Pièce détachée imprimante',
+        quantity: 1,
+        description: 'Tête d’impression emballée',
+        weight_kg: 2.5,
+        length_cm: 40,
+        width_cm: 30,
+        height_cm: 20,
+        photo_paths: [],
+      },
+    ],
+    DEFAULT_ITEM_CATEGORIES
+  );
+  assert.equal(multi.valid, true);
+  assert.equal(multi.items.length, 2);
+  assert.equal(multi.items[1].category_label, 'Autre chose');
+
+  const summary = summarizeOrderItems(multi.items);
+  assert.equal(summary.totalQuantity, 3);
+  assert.equal(summary.totalWeightKg, 4);
+  assert.deepEqual(summary.maxDimensionsCm, { length_cm: 40, width_cm: 30, height_cm: 20 });
+  assert.equal(summary.totalVolumeCm3, 35 * 25 * 4 * 2 + 40 * 30 * 20 * 1);
+
+  const customSafety = evaluateItemsSafety(multi.items, DEFAULT_PROHIBITED_ITEMS, DEFAULT_ITEM_CATEGORIES);
+  assert.equal(customSafety.allowed, true);
+  assert.equal(customSafety.complianceStatus, 'pending_review');
+
+  const blocked = evaluateItemsSafety(
+    [
+      {
+        category_label: 'Autres articles',
+        is_custom_item: false,
+        item_name: 'Bidon essence',
+        quantity: 1,
+        description: 'Bidon de 5 litres d essence',
+        weight_kg: 5,
+        photo_paths: [],
+      },
+    ],
+    DEFAULT_PROHIBITED_ITEMS,
+    DEFAULT_ITEM_CATEGORIES
+  );
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.complianceStatus, 'rejected');
+  assert.ok(blocked.blockedMatches.length >= 1);
+
+  const flagged = evaluateItemsSafety(
+    [
+      {
+        category_label: 'Cadeaux',
+        is_custom_item: false,
+        item_name: 'Coffret bouteille vin',
+        quantity: 1,
+        description: 'Coffret cadeau contenant du vin rouge',
+        weight_kg: 1.5,
+        photo_paths: [],
+      },
+    ],
+    DEFAULT_PROHIBITED_ITEMS,
+    DEFAULT_ITEM_CATEGORIES
+  );
+  assert.equal(flagged.allowed, true);
+  assert.equal(flagged.complianceStatus, 'flagged');
+});
+
+test('scheduling computes real Mali UTC+0 slot capacity strictly bounded by approved courier availability', () => {
+  const now = new Date('2026-12-15T10:00:00.000Z');
+  assert.equal(formatMaliDateISO(now), '2026-12-15');
+  const parts = getMaliNowParts(now);
+  assert.equal(parts.dateIso, '2026-12-15');
+  assert.equal(parts.timeHHMM, '10:00');
+
+  const bounds = parseMaliSlotBoundsUtc('2026-12-15', '14:00', '16:00');
+  assert.equal(bounds.valid, true);
+  assert.equal(bounds.startAtUtc, '2026-12-15T14:00:00.000Z');
+  assert.equal(bounds.endAtUtc, '2026-12-15T16:00:00.000Z');
+
+  const invalidBounds = parseMaliSlotBoundsUtc('2026-12-15', '16:00', '14:00');
+  assert.equal(invalidBounds.valid, false);
+
+  const baseSlot = {
+    id: 'slot-1',
+    slot_date: '2026-12-15',
+    start_time: '14:00',
+    end_time: '16:00',
+    start_at_utc: '2026-12-15T14:00:00.000Z',
+    end_at_utc: '2026-12-15T16:00:00.000Z',
+    label: 'Après-midi 14h-16h',
+    max_capacity: 5,
+    booked_count: 0,
+    is_active: true,
+  };
+
+  // Aucun livreur disponible -> capacité réelle = 0 (jamais confirmée automatiquement)
+  const none = computeRealSlotAvailability({
+    slots: [baseSlot],
+    courierWindows: [],
+    couriers: [{ id: 'c1', status: 'approuve', is_active: true }],
+    now,
+  });
+  assert.equal(none[0].available_couriers_count, 0);
+  assert.equal(none[0].remaining_capacity, 0);
+  assert.equal(none[0].is_bookable, false);
+
+  // Un livreur non approuvé ne compte pas
+  const unapprovedOnly = computeRealSlotAvailability({
+    slots: [baseSlot],
+    courierWindows: [
+      {
+        id: 'w-pending',
+        courier_id: 'c-pend',
+        slot_date: '2026-12-15',
+        start_time: '13:00',
+        end_time: '18:00',
+        start_at_utc: '2026-12-15T13:00:00.000Z',
+        end_at_utc: '2026-12-15T18:00:00.000Z',
+        is_available: true,
+      },
+    ],
+    couriers: [{ id: 'c-pend', status: 'en_attente', is_active: true }],
+    now,
+  });
+  assert.equal(unapprovedOnly[0].available_couriers_count, 0);
+  assert.equal(unapprovedOnly[0].is_bookable, false);
+
+  // 1 livreur approuvé disponible mais max_capacity=5 -> capacité effective plafonnée à 1
+  const oneApproved = computeRealSlotAvailability({
+    slots: [{ ...baseSlot, booked_count: 0 }],
+    courierWindows: [
+      {
+        id: 'w-c1',
+        courier_id: 'c1',
+        slot_date: '2026-12-15',
+        start_time: '14:00',
+        end_time: '17:00',
+        start_at_utc: '2026-12-15T14:00:00.000Z',
+        end_at_utc: '2026-12-15T17:00:00.000Z',
+        is_available: true,
+      },
+    ],
+    couriers: [
+      { id: 'c1', status: 'approuve', is_active: true },
+      { id: 'c2', status: 'approuve', is_active: true },
+    ],
+    now,
+  });
+  assert.equal(oneApproved[0].available_couriers_count, 1);
+  assert.equal(oneApproved[0].remaining_capacity, 1);
+  assert.equal(oneApproved[0].is_bookable, true);
+
+  assert.equal(
+    countImmediateOnlineCouriers([
+      { id: 'c1', status: 'approuve', is_active: true, is_online: true },
+      { id: 'c2', status: 'approuve', is_active: true, is_online: false },
+      { id: 'c3', status: 'en_attente', is_active: true, is_online: true },
+    ]),
+    1
+  );
+});
+
+test('pricingEngine refuses unconfigured pricing rules and calculates exact itemized breakdown when configured', () => {
+  assert.equal(isPricingRuleConfigured(null), false);
+  assert.equal(
+    isPricingRuleConfigured({ id: 'p1', base_fee_fcfa: 1000, pricing_configured_by_admin: false, is_active: true }),
+    false
+  );
+
+  const unconfiguredQuote = calculateRealOrderQuote({
+    rule: null,
+    pickupCommune: 'Commune IV',
+    deliveryCommune: 'Commune V',
+    distanceKm: 6,
+    totalWeightKg: 4,
+    totalVolumeCm3: 60000,
+    deliveryMode: 'scheduled',
+  });
+  assert.equal(unconfiguredQuote.configured, false);
+  assert.equal(unconfiguredQuote.total_fcfa, 0);
+  assert.match(unconfiguredQuote.missing_reason || '', /administrateur/i);
+
+  const configuredQuote = calculateRealOrderQuote({
+    rule: {
+      id: 'rule-real',
+      name: 'Tarif Officiel',
+      base_fee_fcfa: 1500,
+      price_per_km_fcfa: 100,
+      river_crossing_fee_fcfa: 500,
+      peripherie_extra_fcfa: 1000,
+      free_weight_kg: 2,
+      extra_weight_per_kg_fcfa: 300,
+      volume_threshold_cm3: 50000,
+      volume_surcharge_fcfa: 400,
+      immediate_fee_fcfa: 0,
+      scheduled_fee_fcfa: 250,
+      extra_service_fee_fcfa: 150,
+      min_order_fee_fcfa: 2000,
+      pricing_configured_by_admin: true,
+      is_active: true,
+    },
+    pickupCommune: 'Commune IV',
+    deliveryCommune: 'Commune V', // traverse le fleuve
+    distanceKm: 6,
+    totalWeightKg: 3.4, // 2 kg gratuits -> ceil(1.4) = 2 kg extra = 600 FCFA
+    totalVolumeCm3: 60000, // > 50000 -> +400 FCFA
+    deliveryMode: 'scheduled', // +250 FCFA
+  });
+  assert.equal(configuredQuote.configured, true);
+  // 1500 base + 600 distance + 500 river + 600 weight + 400 volume + 250 scheduled + 150 extra = 4000 FCFA
+  assert.equal(configuredQuote.total_fcfa, 4000);
+  assert.equal(configuredQuote.lines.length, 7);
+});
+
+test('mediaValidation safely validates order item photos and blocks path traversal or SVG XSS', () => {
+  assert.equal(isSafeOrderPhotoPath('user_abc1/1700-photo.jpg', 'user_abc1'), true);
+  assert.equal(isSafeOrderPhotoPath('user_other/1700-photo.jpg', 'user_abc1'), false);
+  assert.equal(isSafeOrderPhotoPath('../secret/photo.png'), false);
+
+  const svgRejected = validateOrderItemPhotoPayload('data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=');
+  assert.equal(svgRejected.ok, false);
+
+  const tinyPngB64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const validPng = validateOrderItemPhotoPayload(`data:image/png;base64,${tinyPngB64}`);
+  assert.equal(validPng.ok, true);
+  assert.equal(validPng.extension, 'png');
+  assert.ok((validPng.buffer?.byteLength || 0) > 10);
+});
+
 
 

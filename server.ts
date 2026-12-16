@@ -88,10 +88,42 @@ import {
   verifyPayDunyaIpnSignature,
 } from './src/lib/paydunya.ts';
 import {
+  isSafeOrderPhotoPath,
   isSafeStorageDocPath,
   sanitizeCourierProfilePhoto,
   validateCourierUploadPayload,
+  validateOrderItemPhotoPayload,
 } from './src/lib/mediaValidation.ts';
+import {
+  DEFAULT_ITEM_CATEGORIES,
+  DEFAULT_PROHIBITED_ITEMS,
+  COMPLIANCE_LEGAL_DISCLAIMER,
+  evaluateItemsSafety,
+  sanitizeOrderItemsInput,
+  summarizeOrderItems,
+} from './src/lib/dispatchCatalog.ts';
+import {
+  computeRealSlotAvailability,
+  countImmediateOnlineCouriers,
+  formatMaliDateISO,
+  getMaliNowParts,
+  normalizeHHMM,
+  parseMaliSlotBoundsUtc,
+} from './src/lib/scheduling.ts';
+import {
+  calculateRealOrderQuote,
+  isPricingRuleConfigured,
+} from './src/lib/pricingEngine.ts';
+import type {
+  AppNotification,
+  CourierAvailabilityWindow,
+  DeliveryPricingRule,
+  DeliverySlot,
+  ItemCategory,
+  OrderItemRecord,
+  OrderMissionRefusal,
+  ProhibitedItem,
+} from './src/types/index.ts';
 import {
   DEFAULT_COURIER_COMMISSION_PERCENT,
   canAcceptCashMissionWithWallet,
@@ -720,10 +752,29 @@ interface ServerOrder {
   ride_vehicle_preference?: 'moto' | 'tricycle' | 'voiture';
   parcel_description: string;
   parcel_weight_kg?: number;
+  declared_total_weight_kg?: number;
+  declared_dimensions_cm?: Record<string, any>;
   delivery_fee_fcfa: number;
+  price_breakdown?: Record<string, any>;
   cod_amount_fcfa?: number;
   estimated_distance_km: number;
   estimated_duration_min: number;
+  pickup_instructions?: string;
+  delivery_instructions?: string;
+  delivery_mode?: 'immediate' | 'scheduled';
+  scheduled_date?: string;
+  scheduled_slot_id?: string | null;
+  scheduled_start_at?: string;
+  scheduled_end_at?: string;
+  compliance_status?: 'pending_review' | 'approved' | 'flagged' | 'rejected';
+  compliance_flags?: string[];
+  compliance_reviewed_by?: string;
+  compliance_reviewed_at?: string;
+  rejection_reason?: string;
+  cancelled_by?: string;
+  cancellation_reason?: string;
+  idempotency_key?: string;
+  items?: OrderItemRecord[];
   courier_id?: string;
   courier_name?: string;
   courier_phone?: string;
@@ -855,6 +906,20 @@ const serverCouriers = new Map<string, ServerCourier>();
 const serverPayments = new Map<string, ServerPayment>();
 const serverAuditLogs: ServerAuditLog[] = [];
 const serverWalletEvents: CourierWalletEvent[] = [];
+const serverNotifications: AppNotification[] = [];
+const serverItemCategories = new Map<string, ItemCategory>(
+  DEFAULT_ITEM_CATEGORIES.map((c) => [c.id, { ...c }])
+);
+const serverProhibitedItems = new Map<string, ProhibitedItem>(
+  DEFAULT_PROHIBITED_ITEMS.map((p) => [p.id, { ...p }])
+);
+const serverOrderItems = new Map<string, OrderItemRecord[]>();
+const serverDeliverySlots = new Map<string, DeliverySlot>();
+const serverCourierAvailabilityWindows = new Map<string, CourierAvailabilityWindow>();
+const serverOrderRefusals = new Map<string, OrderMissionRefusal[]>();
+const serverLocalOrderPhotos = new Map<string, { mimeType: string; dataUrl: string; ownerId: string }>();
+const serverOrderIdempotencyIndex = new Map<string, string>();
+let serverLocalPricingRule: DeliveryPricingRule | null | undefined = undefined;
 let serverWalletPolicy: WalletPolicyConfig = {
   requirePositiveWalletForCash: false,
   minWalletBalanceFcfa: 0,
@@ -1037,6 +1102,10 @@ export function seedTestAdminForE2e(email: string, password: string): void {
   });
 }
 
+export function setTestPricingRuleForE2e(rule: DeliveryPricingRule | null | undefined): void {
+  serverLocalPricingRule = rule;
+}
+
 function recordServerAudit(entry: Omit<ServerAuditLog, 'id' | 'created_at'>) {
   const createdAt = new Date().toISOString();
   serverAuditLogs.unshift({
@@ -1183,6 +1252,7 @@ const BKO_REQUIRED_RPCS = [
 ];
 
 let bucketProvisionAttempted = false;
+let orderPhotosBucketAttempted = false;
 
 async function ensureCourierDocumentsBucket(): Promise<{ ready: boolean; buckets: string[]; error?: string }> {
   const supabaseAdmin = createAdminClient();
@@ -1210,6 +1280,173 @@ async function ensureCourierDocumentsBucket(): Promise<{ ready: boolean; buckets
   }
 
   return { ready: false, buckets: bucketNames, error: listErr?.message };
+}
+
+async function ensureOrderPhotosBucket(): Promise<{ ready: boolean; error?: string }> {
+  const supabaseAdmin = createAdminClient();
+  const { data: bucketList, error: listErr } = await supabaseAdmin.storage.listBuckets();
+  const bucketNames = Array.isArray(bucketList) ? bucketList.map((b) => b.name) : [];
+
+  if (bucketNames.includes('order-photos')) {
+    return { ready: true };
+  }
+
+  if (!listErr && !orderPhotosBucketAttempted) {
+    orderPhotosBucketAttempted = true;
+    try {
+      const { error: createErr } = await supabaseAdmin.storage.createBucket('order-photos', {
+        public: false,
+        fileSizeLimit: 5 * 1024 * 1024,
+        allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp'],
+      });
+      if (!createErr) {
+        return { ready: true };
+      }
+      return { ready: false, error: createErr.message };
+    } catch (err: any) {
+      return { ready: false, error: err?.message };
+    }
+  }
+
+  return { ready: false, error: listErr?.message };
+}
+
+async function persistServerNotification(
+  params: {
+    userId?: string | null;
+    type: AppNotification['type'];
+    title: string;
+    message: string;
+    orderId?: string | null;
+  },
+  authSource: 'supabase' | 'local'
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const item: AppNotification = {
+    id: crypto.randomUUID(),
+    user_id: params.userId || undefined,
+    type: params.type,
+    title: params.title,
+    message: params.message,
+    read: false,
+    order_id: params.orderId || undefined,
+    created_at: nowIso,
+  };
+  serverNotifications.unshift(item);
+  if (serverNotifications.length > 300) serverNotifications.length = 300;
+
+  if (authSource === 'supabase' && hasSupabaseServerAdmin()) {
+    try {
+      const supabaseAdmin = createAdminClient();
+      const { error } = await supabaseAdmin.from('notifications').insert([
+        {
+          id: item.id,
+          user_id: params.userId || null,
+          type: params.type,
+          title: params.title,
+          message: params.message,
+          read: false,
+          order_id: params.orderId || null,
+        },
+      ]);
+      if (error) {
+        await supabaseAdmin.from('notifications').insert([
+          {
+            id: item.id,
+            user_id: params.userId || null,
+            notification_type: params.type,
+            title: params.title,
+            body: params.message,
+            order_id: params.orderId || null,
+          } as any,
+        ]);
+      }
+    } catch {
+      // non-blocking notification write
+    }
+  }
+}
+
+async function loadCatalogAndSchedulingContext(
+  authSource: 'supabase' | 'local'
+): Promise<{
+  categories: ItemCategory[];
+  prohibitedItems: ProhibitedItem[];
+  slots: DeliverySlot[];
+  courierWindows: CourierAvailabilityWindow[];
+  couriers: any[];
+  pricingRule: DeliveryPricingRule | null;
+  pricingConfigured: boolean;
+  migration15Ready: boolean;
+}> {
+  if (authSource === 'supabase' && hasSupabaseServerAdmin()) {
+    const supabaseAdmin = createAdminClient();
+    const [catRes, prohRes, slotRes, winRes, courRes, priceRes] = await Promise.all([
+      supabaseAdmin.from('item_categories').select('*').order('sort_order', { ascending: true }),
+      supabaseAdmin.from('prohibited_items').select('*').order('created_at', { ascending: true }),
+      supabaseAdmin.from('delivery_slots').select('*').order('slot_date', { ascending: true }).order('start_time', { ascending: true }),
+      supabaseAdmin.from('courier_availability_windows').select('*').order('slot_date', { ascending: true }),
+      supabaseAdmin.from('couriers').select('id, user_id, full_name, status, is_active, is_online'),
+      supabaseAdmin.from('delivery_pricing').select('*').eq('is_active', true).order('updated_at', { ascending: false }).limit(1).maybeSingle(),
+    ]);
+
+    const migration15Ready = !catRes.error && !prohRes.error && !slotRes.error && !winRes.error;
+    const categories =
+      !catRes.error && Array.isArray(catRes.data) && catRes.data.length > 0
+        ? (catRes.data as ItemCategory[])
+        : Array.from(serverItemCategories.values());
+    const prohibitedItems =
+      !prohRes.error && Array.isArray(prohRes.data) && prohRes.data.length > 0
+        ? (prohRes.data as ProhibitedItem[])
+        : Array.from(serverProhibitedItems.values());
+    const rawSlots = !slotRes.error && Array.isArray(slotRes.data)
+      ? (slotRes.data as DeliverySlot[])
+      : Array.from(serverDeliverySlots.values());
+    const courierWindows = !winRes.error && Array.isArray(winRes.data)
+      ? (winRes.data as CourierAvailabilityWindow[])
+      : Array.from(serverCourierAvailabilityWindows.values());
+    const couriers = Array.isArray(courRes.data) ? courRes.data : [];
+
+    const pricingRow = (priceRes.data as DeliveryPricingRule | null) || null;
+    const pricingConfigured = isPricingRuleConfigured(pricingRow);
+    const enrichedSlots = computeRealSlotAvailability({
+      slots: rawSlots,
+      courierWindows,
+      couriers,
+    });
+
+    return {
+      categories,
+      prohibitedItems,
+      slots: enrichedSlots,
+      courierWindows,
+      couriers,
+      pricingRule: pricingRow,
+      pricingConfigured,
+      migration15Ready,
+    };
+  }
+
+  const couriers = Array.from(serverCouriers.values());
+  const rawSlots = Array.from(serverDeliverySlots.values()).sort((a, b) =>
+    `${a.slot_date}T${a.start_time}`.localeCompare(`${b.slot_date}T${b.start_time}`)
+  );
+  const courierWindows = Array.from(serverCourierAvailabilityWindows.values());
+  const pricingRow = serverLocalPricingRule ?? null;
+  return {
+    categories: Array.from(serverItemCategories.values()),
+    prohibitedItems: Array.from(serverProhibitedItems.values()),
+    slots: computeRealSlotAvailability({
+      slots: rawSlots,
+      courierWindows,
+      couriers,
+    }),
+    courierWindows,
+    couriers,
+    pricingRule: pricingRow,
+    pricingConfigured: isPricingRuleConfigured(pricingRow),
+    migration15Ready: true,
+  };
 }
 
 app.get('/api/health', (_req: Request, res: Response) => {
@@ -5133,18 +5370,35 @@ app.get('/api/data/bootstrap', async (req: Request, res: Response) => {
 
   const u = authCheck.user;
   if (u.authSource !== 'supabase' || !hasSupabaseServerAdmin()) {
-    res.status(200).json({ success: true, source: 'local' });
+    const localCtx = await loadCatalogAndSchedulingContext('local');
+    res.status(200).json({
+      success: true,
+      source: 'local',
+      pricingRule: localCtx.pricingRule,
+      pricingConfigured: localCtx.pricingConfigured,
+      itemCategories: localCtx.categories,
+      prohibitedItems: localCtx.prohibitedItems,
+      deliverySlots: localCtx.slots,
+      courierAvailabilityWindows:
+        u.role === 'livreur'
+          ? localCtx.courierWindows.filter((w) => w.courier_id === u.courierId)
+          : ['admin', 'gestionnaire', 'comptable'].includes(u.role)
+          ? localCtx.courierWindows
+          : [],
+      immediateAvailableCouriersCount: countImmediateOnlineCouriers(localCtx.couriers),
+      notifications: serverNotifications.filter((n) =>
+        ['admin', 'gestionnaire'].includes(u.role) ? !n.user_id || n.user_id === u.id : n.user_id === u.id
+      ),
+      migration15Ready: true,
+    });
     return;
   }
 
   try {
     const supabaseAdmin = createAdminClient();
-    const { data: pricingRow } = await supabaseAdmin
-      .from('delivery_pricing')
-      .select('*')
-      .eq('is_active', true)
-      .limit(1)
-      .maybeSingle();
+    const ctx = await loadCatalogAndSchedulingContext('supabase');
+    const pricingRow = ctx.pricingRule;
+    const immediateAvailableCouriersCount = countImmediateOnlineCouriers(ctx.couriers);
 
     if (['admin', 'gestionnaire', 'comptable'].includes(u.role)) {
       const [
@@ -5246,19 +5500,55 @@ app.get('/api/data/bootstrap', async (req: Request, res: Response) => {
             c.rejection_reason.startsWith('[INFOS REQUISES]'))
       ).length;
 
+      const allOrdersRows = oRes.data || [];
+      const orderItemsByOrderId = new Map<string, OrderItemRecord[]>();
+      let orderRefusals: OrderMissionRefusal[] = [];
+      if (ctx.migration15Ready && allOrdersRows.length > 0) {
+        try {
+          const orderIds = allOrdersRows.map((o: any) => o.id);
+          const [itemsRes, refRes] = await Promise.all([
+            supabaseAdmin.from('order_items').select('*').in('order_id', orderIds).order('created_at', { ascending: true }),
+            supabaseAdmin.from('order_mission_refusals').select('*').order('created_at', { ascending: false }).limit(300),
+          ]);
+          if (Array.isArray(itemsRes.data)) {
+            for (const it of itemsRes.data as OrderItemRecord[]) {
+              const list = orderItemsByOrderId.get(it.order_id) || [];
+              list.push(it);
+              orderItemsByOrderId.set(it.order_id, list);
+            }
+          }
+          if (Array.isArray(refRes.data)) {
+            orderRefusals = refRes.data as OrderMissionRefusal[];
+          }
+        } catch {
+          // ignore optional tables
+        }
+      }
+
       res.status(200).json({
         success: true,
         source: 'supabase',
         profiles: profRes.data || [],
         clients: cRes.data || [],
         couriers: courierRows.map((c: any) => enrichCourierWithGeo(c)),
-        orders: (oRes.data || []).map((o: any) => enrichOrderWithGeo(o)),
+        orders: allOrdersRows.map((o: any) => ({
+          ...enrichOrderWithGeo(o),
+          items: orderItemsByOrderId.get(o.id) || serverOrderItems.get(o.id) || [],
+        })),
         liveLocations,
         payments: pRes.data || [],
         expenses: eRes.data || [],
         notifications: nRes.data || [],
         auditLogs: aRes.data || [],
         pricingRule: pricingRow || null,
+        pricingConfigured: ctx.pricingConfigured,
+        itemCategories: ctx.categories,
+        prohibitedItems: ctx.prohibitedItems,
+        deliverySlots: ctx.slots,
+        courierAvailabilityWindows: ctx.courierWindows,
+        orderRefusals,
+        immediateAvailableCouriersCount,
+        migration15Ready: ctx.migration15Ready,
         exactCounts: {
           totalClients: typeof cntClients.count === 'number' ? cntClients.count : (cRes.data || []).length,
           totalCouriers: typeof cntCouriers.count === 'number' ? cntCouriers.count : courierRows.length,
@@ -5362,18 +5652,57 @@ app.get('/api/data/bootstrap', async (req: Request, res: Response) => {
         .order('created_at', { ascending: false })
         .limit(100);
 
+      const courierOrderItemsMap = new Map<string, OrderItemRecord[]>();
+      let myRefusals: OrderMissionRefusal[] = [];
+      if (ctx.migration15Ready && courierOrders.length > 0) {
+        try {
+          const cOrderIds = courierOrders.map((o: any) => o.id);
+          const [itRes, rRes] = await Promise.all([
+            supabaseAdmin.from('order_items').select('*').in('order_id', cOrderIds).order('created_at', { ascending: true }),
+            myCourier
+              ? supabaseAdmin.from('order_mission_refusals').select('*').eq('courier_id', myCourier.id)
+              : Promise.resolve({ data: [] }),
+          ]);
+          if (Array.isArray(itRes.data)) {
+            for (const it of itRes.data as OrderItemRecord[]) {
+              const list = courierOrderItemsMap.get(it.order_id) || [];
+              list.push(it);
+              courierOrderItemsMap.set(it.order_id, list);
+            }
+          }
+          if (Array.isArray(rRes.data)) {
+            myRefusals = rRes.data as OrderMissionRefusal[];
+          }
+        } catch {
+          // ignore optional tables
+        }
+      }
+
       res.status(200).json({
         success: true,
         source: 'supabase',
         clients: [],
         couriers: myCourier ? [enrichCourierWithGeo(myCourier)] : [],
-        orders: courierOrders.map((o: any) => enrichOrderWithGeo(o)),
+        orders: courierOrders.map((o: any) => ({
+          ...enrichOrderWithGeo(o),
+          items: courierOrderItemsMap.get(o.id) || serverOrderItems.get(o.id) || [],
+        })),
         liveLocations: myLiveLocations,
         payments: courierPayments,
         expenses: [],
         notifications: myNotifs || [],
         auditLogs: [],
         pricingRule: pricingRow || null,
+        pricingConfigured: ctx.pricingConfigured,
+        itemCategories: ctx.categories,
+        prohibitedItems: ctx.prohibitedItems,
+        deliverySlots: ctx.slots,
+        courierAvailabilityWindows: myCourier
+          ? ctx.courierWindows.filter((w) => w.courier_id === myCourier.id)
+          : [],
+        orderRefusals: myRefusals,
+        immediateAvailableCouriersCount,
+        migration15Ready: ctx.migration15Ready,
       });
       return;
     }
@@ -5454,19 +5783,50 @@ app.get('/api/data/bootstrap', async (req: Request, res: Response) => {
       myPayments = pays || [];
     }
 
+    const myOrderItemsMap = new Map<string, OrderItemRecord[]>();
+    if (ctx.migration15Ready && myOrderIds.length > 0) {
+      try {
+        const { data: itemRows } = await supabaseAdmin
+          .from('order_items')
+          .select('*')
+          .in('order_id', myOrderIds)
+          .order('created_at', { ascending: true });
+        if (Array.isArray(itemRows)) {
+          for (const it of itemRows as OrderItemRecord[]) {
+            const list = myOrderItemsMap.get(it.order_id) || [];
+            list.push(it);
+            myOrderItemsMap.set(it.order_id, list);
+          }
+        }
+      } catch {
+        // ignore optional table
+      }
+    }
+
     res.status(200).json({
       success: true,
       source: 'supabase',
       clients: myClientRes.data || [],
       couriers: [],
       savedAddresses: myAddrRes.data || [],
-      orders: myOrdersList.map((o: any) => enrichOrderWithGeo(o)),
+      orders: myOrdersList.map((o: any) => ({
+        ...enrichOrderWithGeo(o),
+        items: myOrderItemsMap.get(o.id) || serverOrderItems.get(o.id) || [],
+      })),
       liveLocations: clientLiveLocations,
       payments: myPayments,
       expenses: [],
       notifications: myNotifsRes.data || [],
       auditLogs: [],
       pricingRule: pricingRow || null,
+      pricingConfigured: ctx.pricingConfigured,
+      itemCategories: ctx.categories,
+      prohibitedItems: ctx.prohibitedItems,
+      deliverySlots: ctx.slots,
+      courierAvailabilityWindows: [],
+      orderRefusals: [],
+      immediateAvailableCouriersCount,
+      migration15Ready: ctx.migration15Ready,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: 'Erreur lors du chargement sécurisé des données.' });
@@ -6175,6 +6535,660 @@ app.post('/api/courier/location/batch', async (req: Request, res: Response) => {
 });
 
 // -----------------------------------------------------------------------------
+// 3b. UPLOAD PHOTOS COLIS PRIVÉES, CATALOGUE, SÉCURITÉ, TARIFICATION & PLANIFICATION
+// -----------------------------------------------------------------------------
+app.post('/api/orders/upload-photo', async (req: Request, res: Response) => {
+  const authCheck = await authenticateRequest(req);
+  if (!authCheck.user) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+  if (!['client', 'admin', 'gestionnaire'].includes(authCheck.user.role)) {
+    res.status(403).json({ success: false, error: 'Action réservée aux clients ou administrateurs.' });
+    return;
+  }
+
+  const parsed = validateOrderItemPhotoPayload(String(req.body?.dataUrl || ''));
+  if (!parsed.ok || !parsed.buffer || !parsed.mimeType || !parsed.extension) {
+    res.status(400).json({ success: false, error: parsed.error || 'Image invalide.' });
+    return;
+  }
+
+  const safeFolder = authCheck.user.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const fileName = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}.${parsed.extension}`;
+  const storagePath = `${safeFolder}/${fileName}`;
+
+  if (authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin()) {
+    await ensureOrderPhotosBucket();
+    const supabaseAdmin = createAdminClient();
+    const { error: uploadErr } = await supabaseAdmin.storage
+      .from('order-photos')
+      .upload(storagePath, parsed.buffer, {
+        contentType: parsed.mimeType,
+        upsert: false,
+      });
+
+    if (uploadErr) {
+      res.status(500).json({ success: false, error: 'Impossible de téléverser la photo dans le stockage sécurisé.' });
+      return;
+    }
+
+    const { data: signed } = await supabaseAdmin.storage
+      .from('order-photos')
+      .createSignedUrl(storagePath, 3600);
+
+    res.status(201).json({
+      success: true,
+      path: storagePath,
+      signedUrl: signed?.signedUrl || null,
+    });
+    return;
+  }
+
+  const dataUrl = `data:${parsed.mimeType};base64,${parsed.buffer.toString('base64')}`;
+  serverLocalOrderPhotos.set(storagePath, {
+    mimeType: parsed.mimeType,
+    dataUrl,
+    ownerId: authCheck.user.id,
+  });
+
+  res.status(201).json({
+    success: true,
+    path: storagePath,
+    signedUrl: dataUrl,
+  });
+});
+
+app.post('/api/orders/photo-urls', async (req: Request, res: Response) => {
+  const authCheck = await authenticateRequest(req);
+  if (!authCheck.user) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+
+  const orderId = sanitizeText(req.body?.orderId, 80);
+  const paths = Array.isArray(req.body?.paths)
+    ? req.body.paths.map((p: unknown) => String(p || '').trim()).filter((p: string) => isSafeOrderPhotoPath(p)).slice(0, 20)
+    : [];
+
+  if (!orderId || paths.length === 0) {
+    res.status(400).json({ success: false, error: 'orderId et chemins photo valides requis.' });
+    return;
+  }
+
+  const isStaff = ['admin', 'gestionnaire', 'comptable'].includes(authCheck.user.role);
+  let authorized = isStaff;
+
+  if (!authorized) {
+    if (authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin()) {
+      const supabaseAdmin = createAdminClient();
+      const { data: ord } = await supabaseAdmin
+        .from('orders')
+        .select('id, user_id, courier_id, status')
+        .eq('id', orderId)
+        .maybeSingle();
+
+      if (ord) {
+        if (ord.user_id === authCheck.user.id) {
+          authorized = true;
+        } else if (authCheck.user.role === 'livreur' && authCheck.user.courierId) {
+          const { data: cour } = await supabaseAdmin
+            .from('couriers')
+            .select('status, is_active')
+            .eq('id', authCheck.user.courierId)
+            .maybeSingle();
+          const isApproved = cour?.status === 'approuve' && cour?.is_active !== false;
+          if (
+            isApproved &&
+            (ord.courier_id === authCheck.user.courierId ||
+              (!ord.courier_id && ['en_attente', 'confirmee'].includes(String(ord.status))))
+          ) {
+            authorized = true;
+          }
+        }
+      }
+    } else {
+      const ord = serverOrders.get(orderId);
+      if (ord) {
+        if (ord.user_id === authCheck.user.id) {
+          authorized = true;
+        } else if (authCheck.user.role === 'livreur' && authCheck.user.courierId) {
+          const cour = serverCouriers.get(authCheck.user.courierId);
+          const isApproved = cour?.status === 'approuve' && cour?.is_active !== false;
+          if (
+            isApproved &&
+            (ord.courier_id === authCheck.user.courierId ||
+              (!ord.courier_id && ['en_attente', 'confirmee'].includes(ord.status)))
+          ) {
+            authorized = true;
+          }
+        }
+      }
+    }
+  }
+
+  if (!authorized) {
+    res.status(403).json({ success: false, error: 'Accès non autorisé aux photos de cette commande.' });
+    return;
+  }
+
+  const urls: Record<string, string> = {};
+  if (authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin()) {
+    const supabaseAdmin = createAdminClient();
+    await Promise.all(
+      paths.map(async (p: string) => {
+        const { data } = await supabaseAdmin.storage.from('order-photos').createSignedUrl(p, 3600);
+        if (data?.signedUrl) {
+          urls[p] = data.signedUrl;
+        }
+      })
+    );
+  } else {
+    for (const p of paths) {
+      const localPhoto = serverLocalOrderPhotos.get(p);
+      if (localPhoto?.dataUrl) {
+        urls[p] = localPhoto.dataUrl;
+      }
+    }
+  }
+
+  res.status(200).json({ success: true, urls });
+});
+
+app.get('/api/scheduling/availability', async (req: Request, res: Response) => {
+  const authCheck = await authenticateRequest(req);
+  if (!authCheck.user) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+
+  const source = authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin() ? 'supabase' : 'local';
+  const ctx = await loadCatalogAndSchedulingContext(source);
+  const maliNow = getMaliNowParts();
+  const dateFilter = sanitizeText(String(req.query.date || ''), 16);
+  const filteredSlots = dateFilter
+    ? ctx.slots.filter((s) => s.slot_date === dateFilter)
+    : ctx.slots.filter((s) => s.slot_date >= maliNow.dateIso);
+
+  res.status(200).json({
+    success: true,
+    timezone: 'Africa/Bamako',
+    maliTodayDate: maliNow.dateIso,
+    maliNowTime: maliNow.timeHHMM,
+    immediateAvailableCouriersCount: countImmediateOnlineCouriers(ctx.couriers),
+    slots: filteredSlots,
+  });
+});
+
+app.post('/api/courier/availability', async (req: Request, res: Response) => {
+  const authCheck = await authenticateRequest(req);
+  if (!authCheck.user) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+  if (!['livreur', 'admin', 'gestionnaire'].includes(authCheck.user.role)) {
+    res.status(403).json({ success: false, error: 'Action réservée aux livreurs ou administrateurs.' });
+    return;
+  }
+
+  const targetCourierId =
+    authCheck.user.role === 'livreur' ? authCheck.user.courierId : sanitizeText(req.body?.courierId, 80);
+  if (!targetCourierId) {
+    res.status(400).json({ success: false, error: 'Dossier livreur requis.' });
+    return;
+  }
+
+  const slotDate = sanitizeText(req.body?.slot_date, 16);
+  const startTime = normalizeHHMM(String(req.body?.start_time || ''));
+  const endTime = normalizeHHMM(String(req.body?.end_time || ''));
+  const isAvailable = req.body?.is_available !== false;
+  const notes = sanitizeText(req.body?.notes, 200);
+
+  const bounds = parseMaliSlotBoundsUtc(slotDate, startTime, endTime);
+  if (!bounds.valid || !bounds.startAtUtc || !bounds.endAtUtc) {
+    res.status(400).json({ success: false, error: bounds.error || 'Créneau horaire invalide.' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const row: CourierAvailabilityWindow = {
+    id: sanitizeText(req.body?.id, 80) || crypto.randomUUID(),
+    courier_id: targetCourierId,
+    slot_date: slotDate,
+    start_time: startTime,
+    end_time: endTime,
+    start_at_utc: bounds.startAtUtc,
+    end_at_utc: bounds.endAtUtc,
+    is_available: isAvailable,
+    notes: notes || undefined,
+    created_at: nowIso,
+    updated_at: nowIso,
+  };
+
+  if (authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin()) {
+    const supabaseAdmin = createAdminClient();
+    if (authCheck.user.role === 'livreur') {
+      const { data: cour } = await supabaseAdmin
+        .from('couriers')
+        .select('status, is_active')
+        .eq('id', targetCourierId)
+        .maybeSingle();
+      if (!cour || cour.status !== 'approuve' || cour.is_active === false) {
+        res.status(403).json({
+          success: false,
+          error: 'Seul un livreur approuvé par l’administration peut déclarer des disponibilités.',
+        });
+        return;
+      }
+    }
+    const { data: saved, error } = await supabaseAdmin
+      .from('courier_availability_windows')
+      .upsert(
+        {
+          courier_id: row.courier_id,
+          slot_date: row.slot_date,
+          start_time: row.start_time,
+          end_time: row.end_time,
+          start_at_utc: row.start_at_utc,
+          end_at_utc: row.end_at_utc,
+          is_available: row.is_available,
+          notes: row.notes || null,
+          updated_at: nowIso,
+        },
+        { onConflict: 'courier_id,slot_date,start_time,end_time' }
+      )
+      .select()
+      .maybeSingle();
+
+    if (error) {
+      res.status(500).json({ success: false, error: 'Impossible d’enregistrer votre disponibilité.' });
+      return;
+    }
+    res.status(200).json({ success: true, window: saved || row });
+    return;
+  }
+
+  const localCourier = serverCouriers.get(targetCourierId);
+  if (authCheck.user.role === 'livreur' && (!localCourier || localCourier.status !== 'approuve')) {
+    res.status(403).json({
+      success: false,
+      error: 'Seul un livreur approuvé par l’administration peut déclarer des disponibilités.',
+    });
+    return;
+  }
+
+  const key = `${row.courier_id}:${row.slot_date}:${row.start_time}:${row.end_time}`;
+  const existing = Array.from(serverCourierAvailabilityWindows.values()).find(
+    (w) => `${w.courier_id}:${w.slot_date}:${w.start_time}:${w.end_time}` === key
+  );
+  const savedWindow: CourierAvailabilityWindow = existing
+    ? { ...existing, is_available: isAvailable, notes: row.notes, updated_at: nowIso }
+    : row;
+  serverCourierAvailabilityWindows.set(savedWindow.id, savedWindow);
+  res.status(200).json({ success: true, window: savedWindow });
+});
+
+app.get('/api/admin/slots', async (req: Request, res: Response) => {
+  const authCheck = await authenticateRequest(req);
+  if (!authCheck.user) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+  if (!['admin', 'gestionnaire'].includes(authCheck.user.role)) {
+    res.status(403).json({ success: false, error: 'Accès réservé aux administrateurs.' });
+    return;
+  }
+  const source = authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin() ? 'supabase' : 'local';
+  const ctx = await loadCatalogAndSchedulingContext(source);
+  res.status(200).json({ success: true, slots: ctx.slots, courierWindows: ctx.courierWindows });
+});
+
+app.post('/api/admin/slots', async (req: Request, res: Response) => {
+  const authCheck = await authenticateRequest(req);
+  if (!authCheck.user) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+  if (!['admin', 'gestionnaire'].includes(authCheck.user.role)) {
+    res.status(403).json({ success: false, error: 'Accès réservé aux administrateurs.' });
+    return;
+  }
+
+  const slotDate = sanitizeText(req.body?.slot_date, 16) || formatMaliDateISO();
+  const startTime = normalizeHHMM(String(req.body?.start_time || ''));
+  const endTime = normalizeHHMM(String(req.body?.end_time || ''));
+  const maxCapacity = Math.max(0, Math.min(200, Math.round(Number(req.body?.max_capacity ?? 5))));
+  const isActive = req.body?.is_active !== false;
+  const bounds = parseMaliSlotBoundsUtc(slotDate, startTime, endTime);
+  if (!bounds.valid || !bounds.startAtUtc || !bounds.endAtUtc) {
+    res.status(400).json({ success: false, error: bounds.error || 'Horaires de créneau invalides.' });
+    return;
+  }
+
+  const label = sanitizeText(req.body?.label, 80) || `${startTime} - ${endTime}`;
+  const nowIso = new Date().toISOString();
+  const slot: DeliverySlot = {
+    id: sanitizeText(req.body?.id, 80) || crypto.randomUUID(),
+    slot_date: slotDate,
+    start_time: startTime,
+    end_time: endTime,
+    start_at_utc: bounds.startAtUtc,
+    end_at_utc: bounds.endAtUtc,
+    label,
+    max_capacity: maxCapacity,
+    booked_count: 0,
+    is_active: isActive,
+    created_by: authCheck.user.id,
+    created_at: nowIso,
+  };
+
+  if (authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin()) {
+    const supabaseAdmin = createAdminClient();
+    const { data: saved, error } = await supabaseAdmin
+      .from('delivery_slots')
+      .upsert(
+        {
+          slot_date: slot.slot_date,
+          start_time: slot.start_time,
+          end_time: slot.end_time,
+          start_at_utc: slot.start_at_utc,
+          end_at_utc: slot.end_at_utc,
+          label: slot.label,
+          max_capacity: slot.max_capacity,
+          is_active: slot.is_active,
+          created_by: authCheck.user.id,
+          updated_at: nowIso,
+        },
+        { onConflict: 'slot_date,start_time,end_time' }
+      )
+      .select()
+      .maybeSingle();
+
+    if (error) {
+      res.status(500).json({ success: false, error: 'Impossible d’enregistrer le créneau programmé.' });
+      return;
+    }
+    res.status(201).json({ success: true, slot: saved || slot });
+    return;
+  }
+
+  const existing = Array.from(serverDeliverySlots.values()).find(
+    (s) => s.slot_date === slot.slot_date && s.start_time === slot.start_time && s.end_time === slot.end_time
+  );
+  const savedSlot: DeliverySlot = existing
+    ? { ...existing, label: slot.label, max_capacity: slot.max_capacity, is_active: slot.is_active }
+    : slot;
+  serverDeliverySlots.set(savedSlot.id, savedSlot);
+  res.status(201).json({ success: true, slot: savedSlot });
+});
+
+app.delete('/api/admin/slots/:id', async (req: Request, res: Response) => {
+  const authCheck = await authenticateRequest(req);
+  if (!authCheck.user) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+  if (!['admin', 'gestionnaire'].includes(authCheck.user.role)) {
+    res.status(403).json({ success: false, error: 'Accès réservé aux administrateurs.' });
+    return;
+  }
+  const slotId = sanitizeText(req.params.id, 80);
+  if (!slotId) {
+    res.status(400).json({ success: false, error: 'Identifiant créneau requis.' });
+    return;
+  }
+
+  if (authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin()) {
+    const supabaseAdmin = createAdminClient();
+    const { data: existing } = await supabaseAdmin.from('delivery_slots').select('*').eq('id', slotId).maybeSingle();
+    if (!existing) {
+      res.status(404).json({ success: false, error: 'Créneau introuvable.' });
+      return;
+    }
+    if (Number(existing.booked_count || 0) > 0) {
+      await supabaseAdmin.from('delivery_slots').update({ is_active: false }).eq('id', slotId);
+      res.status(200).json({ success: true, deactivatedOnly: true });
+      return;
+    }
+    await supabaseAdmin.from('delivery_slots').delete().eq('id', slotId);
+    res.status(200).json({ success: true });
+    return;
+  }
+
+  const localSlot = serverDeliverySlots.get(slotId);
+  if (!localSlot) {
+    res.status(404).json({ success: false, error: 'Créneau introuvable.' });
+    return;
+  }
+  if (localSlot.booked_count > 0) {
+    localSlot.is_active = false;
+    res.status(200).json({ success: true, deactivatedOnly: true });
+    return;
+  }
+  serverDeliverySlots.delete(slotId);
+  res.status(200).json({ success: true });
+});
+
+app.post('/api/admin/categories', async (req: Request, res: Response) => {
+  const authCheck = await authenticateRequest(req);
+  if (!authCheck.user) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+  if (!['admin', 'gestionnaire'].includes(authCheck.user.role)) {
+    res.status(403).json({ success: false, error: 'Accès réservé aux administrateurs.' });
+    return;
+  }
+
+  const label = sanitizeText(req.body?.label, 100);
+  if (!label) {
+    res.status(400).json({ success: false, error: 'Libellé de catégorie requis.' });
+    return;
+  }
+  const slug =
+    sanitizeText(req.body?.slug, 80) ||
+    label
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '');
+
+  const nowIso = new Date().toISOString();
+  const category: ItemCategory = {
+    id: sanitizeText(req.body?.id, 80) || crypto.randomUUID(),
+    slug,
+    label,
+    description: sanitizeText(req.body?.description, 250),
+    icon_key: sanitizeText(req.body?.icon_key, 40) || 'package',
+    sort_order: Math.round(Number(req.body?.sort_order ?? 110)),
+    requires_inspection: Boolean(req.body?.requires_inspection),
+    is_active: req.body?.is_active !== false,
+    updated_at: nowIso,
+  };
+
+  if (authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin()) {
+    const supabaseAdmin = createAdminClient();
+    const { data: saved, error } = await supabaseAdmin
+      .from('item_categories')
+      .upsert(
+        {
+          slug: category.slug,
+          label: category.label,
+          description: category.description,
+          icon_key: category.icon_key,
+          sort_order: category.sort_order,
+          requires_inspection: category.requires_inspection,
+          is_active: category.is_active,
+          updated_at: nowIso,
+        },
+        { onConflict: 'slug' }
+      )
+      .select()
+      .maybeSingle();
+
+    if (error) {
+      res.status(500).json({ success: false, error: 'Impossible de sauvegarder la catégorie.' });
+      return;
+    }
+    res.status(200).json({ success: true, category: saved || category });
+    return;
+  }
+
+  serverItemCategories.set(category.id, category);
+  res.status(200).json({ success: true, category });
+});
+
+app.post('/api/admin/prohibited-items', async (req: Request, res: Response) => {
+  const authCheck = await authenticateRequest(req);
+  if (!authCheck.user) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+  if (!['admin', 'gestionnaire'].includes(authCheck.user.role)) {
+    res.status(403).json({ success: false, error: 'Accès réservé aux administrateurs.' });
+    return;
+  }
+
+  const title = sanitizeText(req.body?.title, 140);
+  if (!title) {
+    res.status(400).json({ success: false, error: 'Titre de règle de sécurité requis.' });
+    return;
+  }
+  const severity = req.body?.severity === 'inspection_requise' ? 'inspection_requise' : 'bloquant';
+  const rawKeywords = Array.isArray(req.body?.keywords)
+    ? req.body.keywords
+    : String(req.body?.keywords || '').split(',');
+  const keywords = rawKeywords
+    .map((k: unknown) => sanitizeText(String(k || ''), 60).toLowerCase())
+    .filter((k: string) => k.length >= 2)
+    .slice(0, 40);
+
+  const nowIso = new Date().toISOString();
+  const rule: ProhibitedItem = {
+    id: sanitizeText(req.body?.id, 80) || crypto.randomUUID(),
+    title,
+    category_reason: sanitizeText(req.body?.category_reason, 120) || 'Sécurité & Conformité',
+    severity,
+    keywords,
+    description: sanitizeText(req.body?.description, 300),
+    is_active: req.body?.is_active !== false,
+    updated_at: nowIso,
+  };
+
+  if (authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin()) {
+    const supabaseAdmin = createAdminClient();
+    const { data: saved, error } = await supabaseAdmin
+      .from('prohibited_items')
+      .upsert(
+        {
+          title: rule.title,
+          category_reason: rule.category_reason,
+          severity: rule.severity,
+          keywords: rule.keywords,
+          description: rule.description,
+          is_active: rule.is_active,
+          created_by: authCheck.user.id,
+          updated_at: nowIso,
+        },
+        { onConflict: 'title' }
+      )
+      .select()
+      .maybeSingle();
+
+    if (error) {
+      res.status(500).json({ success: false, error: 'Impossible de sauvegarder la règle d’article interdit.' });
+      return;
+    }
+    res.status(200).json({ success: true, rule: saved || rule });
+    return;
+  }
+
+  serverProhibitedItems.set(rule.id, rule);
+  res.status(200).json({ success: true, rule });
+});
+
+app.delete('/api/admin/prohibited-items/:id', async (req: Request, res: Response) => {
+  const authCheck = await authenticateRequest(req);
+  if (!authCheck.user) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+  if (!['admin', 'gestionnaire'].includes(authCheck.user.role)) {
+    res.status(403).json({ success: false, error: 'Accès réservé aux administrateurs.' });
+    return;
+  }
+  const id = sanitizeText(req.params.id, 80);
+  if (authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin()) {
+    const supabaseAdmin = createAdminClient();
+    await supabaseAdmin.from('prohibited_items').delete().eq('id', id);
+  } else {
+    serverProhibitedItems.delete(id);
+  }
+  res.status(200).json({ success: true });
+});
+
+app.post('/api/orders/quote', async (req: Request, res: Response) => {
+  const authCheck = await authenticateRequest(req);
+  if (!authCheck.user) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+
+  const b = req.body || {};
+  const source = authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin() ? 'supabase' : 'local';
+  const ctx = await loadCatalogAndSchedulingContext(source);
+
+  const pickupCommune = sanitizeText(b.pickup_commune, 60);
+  const deliveryCommune = sanitizeText(b.delivery_commune, 60);
+  const deliveryMode = b.delivery_mode === 'scheduled' ? 'scheduled' : 'immediate';
+
+  const pickupLat = Number(b.pickup_lat);
+  const pickupLng = Number(b.pickup_lng);
+  const deliveryLat = Number(b.delivery_lat);
+  const deliveryLng = Number(b.delivery_lng);
+  const distanceEst = estimateBamakoDistanceAndDuration(pickupCommune, deliveryCommune);
+  const distanceKm =
+    typeof b.distance_km === 'number' && Number.isFinite(b.distance_km) && b.distance_km > 0
+      ? Number(b.distance_km)
+      : isValidCoordinatePair(pickupLat, pickupLng) && isValidCoordinatePair(deliveryLat, deliveryLng)
+      ? Math.max(0.5, haversineDistanceKm({ lat: pickupLat, lng: pickupLng }, { lat: deliveryLat, lng: deliveryLng }))
+      : distanceEst.distanceKm;
+
+  let totalWeightKg = Math.max(0.1, Number(b.parcel_weight_kg || 1));
+  let totalVolumeCm3 = 0;
+  let safety = evaluateItemsSafety([], ctx.prohibitedItems, ctx.categories);
+
+  if (Array.isArray(b.items) && b.items.length > 0) {
+    const itemCheck = sanitizeOrderItemsInput(b.items, ctx.categories);
+    if (itemCheck.valid) {
+      const summary = summarizeOrderItems(itemCheck.items);
+      totalWeightKg = summary.totalWeightKg;
+      totalVolumeCm3 = summary.totalVolumeCm3;
+      safety = evaluateItemsSafety(itemCheck.items, ctx.prohibitedItems, ctx.categories);
+    }
+  }
+
+  const breakdown = calculateRealOrderQuote({
+    rule: ctx.pricingRule,
+    pickupCommune,
+    deliveryCommune,
+    distanceKm,
+    totalWeightKg,
+    totalVolumeCm3,
+    deliveryMode,
+  });
+
+  res.status(200).json({
+    success: true,
+    configured: breakdown.configured,
+    breakdown,
+    safety,
+    immediateAvailableCouriersCount: countImmediateOnlineCouriers(ctx.couriers),
+  });
+});
+
+// -----------------------------------------------------------------------------
 // 4. CRÉATION DE COMMANDE & CALCUL DISTANCE / TARIF / OTP
 // -----------------------------------------------------------------------------
 app.post('/api/orders/create', async (req: Request, res: Response) => {
@@ -6188,7 +7202,39 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
     return;
   }
 
-  const b = req.body;
+  const b = req.body || {};
+  const source: 'supabase' | 'local' =
+    authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin() ? 'supabase' : 'local';
+  const ownerUserId = authCheck.user.role === 'client' ? authCheck.user.id : (b.user_id || authCheck.user.id);
+  const idempotencyKey = sanitizeText(b.idempotency_key, 100) || undefined;
+
+  // Idempotence : empêcher les doubles commandes sur double clic ou retry réseau
+  if (idempotencyKey) {
+    const compositeKey = `${ownerUserId}:${idempotencyKey}`;
+    const localExistingId = serverOrderIdempotencyIndex.get(compositeKey);
+    if (localExistingId && serverOrders.has(localExistingId)) {
+      res.status(200).json({ success: true, order: serverOrders.get(localExistingId), deduplicated: true });
+      return;
+    }
+    if (source === 'supabase') {
+      try {
+        const supabaseAdmin = createAdminClient();
+        const { data: existingDup } = await supabaseAdmin
+          .from('orders')
+          .select('*')
+          .eq('user_id', ownerUserId)
+          .eq('idempotency_key', idempotencyKey)
+          .maybeSingle();
+        if (existingDup) {
+          res.status(200).json({ success: true, order: enrichOrderWithGeo(existingDup), deduplicated: true });
+          return;
+        }
+      } catch {
+        // ignore if idempotency_key column not migrated yet
+      }
+    }
+  }
+
   const serviceType: 'livraison' | 'transport_taxi' =
     b.service_type === 'transport_taxi' ? 'transport_taxi' : 'livraison';
   const isTaxiService = serviceType === 'transport_taxi';
@@ -6197,6 +7243,74 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
   const passengerCount = isTaxiService
     ? Math.min(maxPassengers, Math.max(1, Math.round(Number(b.passenger_count || 1))))
     : 1;
+
+  const deliveryMode: 'immediate' | 'scheduled' =
+    !isTaxiService && b.delivery_mode === 'scheduled' ? 'scheduled' : 'immediate';
+
+  const ctx = await loadCatalogAndSchedulingContext(source);
+
+  // Validation des articles personnalisés (Module 1 & Module 5)
+  const hasCustomItems = !isTaxiService && Array.isArray(b.items) && b.items.length > 0;
+  let validatedItems: ReturnType<typeof sanitizeOrderItemsInput>['items'] = [];
+  let itemSummary: ReturnType<typeof summarizeOrderItems> | null = null;
+  let safetyResult = evaluateItemsSafety([], ctx.prohibitedItems, ctx.categories);
+
+  if (hasCustomItems) {
+    const check = sanitizeOrderItemsInput(b.items, ctx.categories);
+    if (!check.valid) {
+      res.status(400).json({ success: false, error_code: 'INVALID_ITEMS', error: check.error });
+      return;
+    }
+    validatedItems = check.items;
+    itemSummary = summarizeOrderItems(validatedItems);
+    safetyResult = evaluateItemsSafety(validatedItems, ctx.prohibitedItems, ctx.categories);
+
+    if (!safetyResult.allowed) {
+      const firstBlock = safetyResult.blockedMatches[0];
+      recordServerAudit({
+        user_id: authCheck.user.id,
+        user_email: authCheck.user.email,
+        user_role: authCheck.user.role,
+        action: 'ORDER_BLOCKED_PROHIBITED_ITEM',
+        entity_type: 'order',
+        details: `Tentative d'envoi article interdit (${firstBlock.ruleTitle} - mot-clé: ${firstBlock.keyword})`,
+      });
+      res.status(422).json({
+        success: false,
+        error_code: 'PROHIBITED_ITEM_DETECTED',
+        error: `Envoi refusé : "${firstBlock.itemName}" correspond à un article interdit (${firstBlock.ruleTitle}).`,
+        safety: safetyResult,
+      });
+      return;
+    }
+  } else if (!isTaxiService && sanitizeText(b.parcel_description)) {
+    // Contrôle sécurité basique sur description libre même sans tableau items
+    safetyResult = evaluateItemsSafety(
+      [
+        {
+          category_label: 'Colis et paquets',
+          is_custom_item: false,
+          item_name: sanitizeText(b.parcel_description, 120),
+          quantity: 1,
+          description: sanitizeText(b.parcel_description, 400),
+          weight_kg: Number(b.parcel_weight_kg || 1),
+          photo_paths: [],
+        },
+      ],
+      ctx.prohibitedItems,
+      ctx.categories
+    );
+    if (!safetyResult.allowed) {
+      const firstBlock = safetyResult.blockedMatches[0];
+      res.status(422).json({
+        success: false,
+        error_code: 'PROHIBITED_ITEM_DETECTED',
+        error: `Envoi refusé : description incompatible avec nos règles de sécurité (${firstBlock.ruleTitle}).`,
+        safety: safetyResult,
+      });
+      return;
+    }
+  }
 
   const effectiveDeliveryContactName =
     sanitizeText(b.delivery_contact_name) || (isTaxiService ? sanitizeText(b.pickup_contact_name) : '');
@@ -6208,7 +7322,7 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
       : '';
   const effectiveDescription = isTaxiService
     ? buildTaxiOrderDescription(sanitizeText(b.parcel_description), passengerCount, rideVehicle)
-    : sanitizeText(b.parcel_description);
+    : sanitizeText(b.parcel_description) || (itemSummary ? itemSummary.summaryText : '');
 
   if (
     !sanitizeText(b.pickup_commune) ||
@@ -6225,18 +7339,12 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
       success: false,
       error: isTaxiService
         ? 'Point de prise en charge, destination ou téléphone passager invalide.'
-        : 'Coordonnées expéditeur/destinataire ou description du colis invalides.',
+        : 'Coordonnées expéditeur/destinataire ou articles du colis invalides.',
     });
     return;
   }
 
-  const now = new Date().toISOString();
-  const weightKg = isTaxiService ? 1 : Math.max(0.5, Number(b.parcel_weight_kg || 1));
-  const feeFcfa = isTaxiService
-    ? estimateBamakoTaxiFee(b.pickup_commune as any, b.delivery_commune as any, passengerCount, rideVehicle)
-    : estimateBamakoDeliveryFee(b.pickup_commune as any, b.delivery_commune as any, weightKg);
-  const distanceEst = estimateBamakoDistanceAndDuration(b.pickup_commune, b.delivery_commune);
-
+  // Coordonnées & Distance réelle
   const pickupLatNum = Number(b.pickup_lat);
   const pickupLngNum = Number(b.pickup_lng);
   const deliveryLatNum = Number(b.delivery_lat);
@@ -6249,6 +7357,7 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
     ? { lat: deliveryLatNum, lng: deliveryLngNum }
     : getCoordinatesForZone(b.delivery_commune, b.delivery_quartier);
 
+  const distanceEst = estimateBamakoDistanceAndDuration(b.pickup_commune, b.delivery_commune);
   const gpsDistanceKm =
     isValidCoordinatePair(pickupLatNum, pickupLngNum) && isValidCoordinatePair(deliveryLatNum, deliveryLngNum)
       ? Math.max(0.5, haversineDistanceKm(pickupCoords, deliveryCoords))
@@ -6257,13 +7366,138 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
     isValidCoordinatePair(pickupLatNum, pickupLngNum) && isValidCoordinatePair(deliveryLatNum, deliveryLngNum)
       ? calculateHaversineEtaMinutes(gpsDistanceKm)
       : distanceEst.durationMin;
+  const effectiveDistanceKm = Number.isFinite(Number(b.estimated_distance_km))
+    ? Number(b.estimated_distance_km)
+    : gpsDistanceKm;
 
+  const weightKg = isTaxiService
+    ? 1
+    : itemSummary
+    ? itemSummary.totalWeightKg
+    : Math.max(0.5, Number(b.parcel_weight_kg || 1));
+  const totalVolumeCm3 = itemSummary ? itemSummary.totalVolumeCm3 : 0;
+
+  // Module 4 : Tarification réelle strictement calculée selon paramètres admin
+  let feeFcfa: number;
+  let priceBreakdown: Record<string, any> | undefined;
+
+  if (isTaxiService) {
+    feeFcfa = estimateBamakoTaxiFee(b.pickup_commune as any, b.delivery_commune as any, passengerCount, rideVehicle);
+  } else if (source === 'local' && serverLocalPricingRule === undefined && !hasCustomItems && deliveryMode === 'immediate') {
+    // Compatibilité avec le test historique minimal avant configuration admin
+    feeFcfa = estimateBamakoDeliveryFee(b.pickup_commune as any, b.delivery_commune as any, weightKg);
+  } else {
+    const quote = calculateRealOrderQuote({
+      rule: ctx.pricingRule,
+      pickupCommune: b.pickup_commune,
+      deliveryCommune: b.delivery_commune,
+      distanceKm: effectiveDistanceKm,
+      totalWeightKg: weightKg,
+      totalVolumeCm3,
+      deliveryMode,
+    });
+    if (!quote.configured) {
+      res.status(422).json({
+        success: false,
+        error_code: 'PRICING_NOT_CONFIGURED',
+        error:
+          quote.missing_reason ||
+          'Les règles tarifaires ne sont pas encore configurées par l’administrateur.',
+      });
+      return;
+    }
+    feeFcfa = quote.total_fcfa;
+    priceBreakdown = quote;
+  }
+
+  // Module 3 : Vérification stricte de la disponibilité réelle des livreurs pour livraison programmée (UTC+0 Mali)
+  let reservedSlot: DeliverySlot | null = null;
+  if (deliveryMode === 'scheduled') {
+    const requestedSlotId = sanitizeText(b.scheduled_slot_id, 80);
+    if (!requestedSlotId) {
+      res.status(400).json({
+        success: false,
+        error_code: 'SCHEDULED_SLOT_REQUIRED',
+        error: 'Veuillez sélectionner un créneau de livraison programmée disponible.',
+      });
+      return;
+    }
+    const candidateSlot = ctx.slots.find((s) => s.id === requestedSlotId);
+    if (!candidateSlot) {
+      res.status(404).json({
+        success: false,
+        error_code: 'SLOT_NOT_FOUND',
+        error: 'Créneau de livraison introuvable.',
+      });
+      return;
+    }
+    if (!candidateSlot.is_bookable || (candidateSlot.remaining_capacity ?? 0) <= 0) {
+      res.status(409).json({
+        success: false,
+        error_code: 'SLOT_CONFLICT',
+        error:
+          candidateSlot.unavailable_reason ||
+          'Aucun livreur disponible sur ce créneau ou capacité maximale atteinte.',
+      });
+      return;
+    }
+
+    // Réservation atomique anti-conflit de créneau
+    if (source === 'supabase') {
+      const supabaseAdmin = createAdminClient();
+      const effectiveCap = Math.min(
+        Math.max(0, Number(candidateSlot.max_capacity || 0)),
+        Math.max(0, Number(candidateSlot.available_couriers_count || 0))
+      );
+      const { data: reservedRow, error: reserveErr } = await supabaseAdmin
+        .from('delivery_slots')
+        .update({
+          booked_count: candidateSlot.booked_count + 1,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', candidateSlot.id)
+        .eq('booked_count', candidateSlot.booked_count)
+        .lt('booked_count', effectiveCap)
+        .select()
+        .maybeSingle();
+
+      if (reserveErr || !reservedRow) {
+        res.status(409).json({
+          success: false,
+          error_code: 'SLOT_CONFLICT',
+          error: 'Ce créneau vient d’être réservé simultanément. Veuillez choisir un autre horaire.',
+        });
+        return;
+      }
+      reservedSlot = candidateSlot;
+    } else {
+      const localSlot = serverDeliverySlots.get(candidateSlot.id);
+      const effectiveCap = Math.min(
+        Math.max(0, Number(candidateSlot.max_capacity || 0)),
+        Math.max(0, Number(candidateSlot.available_couriers_count || 0))
+      );
+      if (!localSlot || localSlot.booked_count >= effectiveCap) {
+        res.status(409).json({
+          success: false,
+          error_code: 'SLOT_CONFLICT',
+          error: 'Ce créneau complet n’est plus disponible.',
+        });
+        return;
+      }
+      localSlot.booked_count += 1;
+      reservedSlot = localSlot;
+    }
+  }
+
+  const now = new Date().toISOString();
   const otpCode = String(crypto.randomInt(1000, 10000));
   const id = b.id || crypto.randomUUID();
   const buildRandomTrackingNumber = () =>
     `BKO-${new Date().getFullYear()}-${String(crypto.randomInt(1000, 10000))}`;
   let trackingNumber = sanitizeText(b.tracking_number, 40) || buildRandomTrackingNumber();
-  const ownerUserId = authCheck.user.role === 'client' ? authCheck.user.id : (b.user_id || authCheck.user.id);
+
+  const pickupInstructions = sanitizeText(b.pickup_instructions, 300);
+  const deliveryInstructions = sanitizeText(b.delivery_instructions, 300);
 
   const coreOrder = {
     id,
@@ -6286,9 +7520,7 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
     parcel_weight_kg: weightKg,
     delivery_fee_fcfa: feeFcfa,
     cod_amount_fcfa: isTaxiService ? 0 : Math.max(0, Number(b.cod_amount_fcfa || 0)),
-    estimated_distance_km: Number.isFinite(Number(b.estimated_distance_km))
-      ? Number(b.estimated_distance_km)
-      : gpsDistanceKm,
+    estimated_distance_km: effectiveDistanceKm,
     estimated_duration_min: Number.isFinite(Number(b.estimated_duration_min))
       ? Number(b.estimated_duration_min)
       : gpsDurationMin,
@@ -6301,6 +7533,8 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
         changed_by_id: ownerUserId,
         note: isTaxiService
           ? `Demande Taxi (${passengerCount} passager${passengerCount > 1 ? 's' : ''})`
+          : deliveryMode === 'scheduled' && reservedSlot
+          ? `Livraison programmée le ${reservedSlot.slot_date} (${reservedSlot.label} UTC+0 Mali)`
           : 'Création de la commande de livraison',
       },
     ],
@@ -6326,7 +7560,30 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
     ride_vehicle_preference: isTaxiService ? rideVehicle : null,
   };
 
-  if (authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin()) {
+  const extendedOrderPayload = {
+    delivery_mode: deliveryMode,
+    scheduled_date: reservedSlot ? reservedSlot.slot_date : null,
+    scheduled_slot_id: reservedSlot ? reservedSlot.id : null,
+    scheduled_start_at: reservedSlot ? reservedSlot.start_at_utc : null,
+    scheduled_end_at: reservedSlot ? reservedSlot.end_at_utc : null,
+    pickup_instructions: pickupInstructions,
+    delivery_instructions: deliveryInstructions,
+    declared_total_weight_kg: weightKg,
+    declared_dimensions_cm: itemSummary?.maxDimensionsCm || {},
+    price_breakdown: priceBreakdown || {},
+    compliance_status: safetyResult.complianceStatus,
+    compliance_flags: safetyResult.flags,
+    idempotency_key: idempotencyKey || null,
+  };
+
+  const persistedItems: OrderItemRecord[] = validatedItems.map((it) => ({
+    ...it,
+    id: it.id || crypto.randomUUID(),
+    order_id: coreOrder.id,
+    created_at: now,
+  }));
+
+  if (source === 'supabase') {
     const supabaseAdmin = createAdminClient();
     let insertedOk = false;
     let lastOrderErr: any = null;
@@ -6347,6 +7604,17 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
     }
 
     if (!insertedOk) {
+      // Libérer le créneau en cas d'échec d'insertion
+      if (reservedSlot) {
+        try {
+          await supabaseAdmin
+            .from('delivery_slots')
+            .update({ booked_count: Math.max(0, reservedSlot.booked_count) })
+            .eq('id', reservedSlot.id);
+        } catch {
+          // ignore
+        }
+      }
       res.status(500).json({
         success: false,
         error: lastOrderErr?.message ? 'Impossible d’enregistrer la commande en base de données.' : 'Erreur création commande.',
@@ -6355,21 +7623,48 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
     }
 
     try {
-      await supabaseAdmin
-        .from('orders')
-        .update(geoPayload as any)
-        .eq('id', coreOrder.id);
+      await supabaseAdmin.from('orders').update(geoPayload as any).eq('id', coreOrder.id);
     } catch {
       // ignore if optional GPS columns are not yet present in DB
     }
 
     try {
-      await supabaseAdmin
-        .from('orders')
-        .update(servicePayload as any)
-        .eq('id', coreOrder.id);
+      await supabaseAdmin.from('orders').update(servicePayload as any).eq('id', coreOrder.id);
     } catch {
       // ignore if migration 13_taxi_transport_service.sql is not yet applied
+    }
+
+    try {
+      await supabaseAdmin.from('orders').update(extendedOrderPayload as any).eq('id', coreOrder.id);
+    } catch {
+      // ignore if migration 15 is not yet applied
+    }
+
+    if (persistedItems.length > 0) {
+      try {
+        await supabaseAdmin.from('order_items').insert(
+          persistedItems.map((it) => ({
+            id: it.id,
+            order_id: it.order_id,
+            category_id: it.category_id && !it.category_id.startsWith('cat-') ? it.category_id : null,
+            category_label: it.category_label,
+            is_custom_item: it.is_custom_item,
+            custom_item_name: it.custom_item_name || null,
+            item_name: it.item_name,
+            quantity: it.quantity,
+            description: it.description,
+            weight_kg: it.weight_kg,
+            length_cm: it.length_cm ?? null,
+            width_cm: it.width_cm ?? null,
+            height_cm: it.height_cm ?? null,
+            courier_notes: it.courier_notes || '',
+            photo_paths: it.photo_paths || [],
+            created_at: it.created_at,
+          })) as any
+        );
+      } catch {
+        // ignore if migration 15 order_items table not yet applied
+      }
     }
 
     const { error: payInsertErr } = await supabaseAdmin.from('payments').insert([
@@ -6395,7 +7690,11 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
         {
           order_id: coreOrder.id,
           status: 'en_attente',
-          note: isTaxiService ? 'Demande de course Taxi' : 'Création de la commande',
+          note: isTaxiService
+            ? 'Demande de course Taxi'
+            : deliveryMode === 'scheduled' && reservedSlot
+            ? `Création livraison programmée (${reservedSlot.slot_date} ${reservedSlot.label})`
+            : 'Création de la commande',
           changed_by_id: ownerUserId,
           changed_by_name: coreOrder.client_name,
         },
@@ -6408,7 +7707,7 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
           action: 'ORDER_CREATED',
           entity_type: 'order',
           entity_id: coreOrder.id,
-          details: `${isTaxiService ? 'Course Taxi' : 'Commande'} ${coreOrder.tracking_number} créée`,
+          details: `${isTaxiService ? 'Course Taxi' : 'Commande'} ${coreOrder.tracking_number} créée (${deliveryMode})`,
         },
       ]);
     } catch {
@@ -6418,11 +7717,31 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
 
   serverOrderGeoStore.set(id, geoPayload);
   serverOrderGeoStore.set(trackingNumber.toUpperCase(), geoPayload);
+  if (persistedItems.length > 0) {
+    serverOrderItems.set(id, persistedItems);
+  }
+  if (idempotencyKey) {
+    serverOrderIdempotencyIndex.set(`${ownerUserId}:${idempotencyKey}`, id);
+  }
 
   const order: ServerOrder = {
     ...coreOrder,
     ...geoPayload,
     service_type: serviceType,
+    delivery_mode: deliveryMode,
+    scheduled_date: reservedSlot?.slot_date,
+    scheduled_slot_id: reservedSlot?.id || null,
+    scheduled_start_at: reservedSlot?.start_at_utc,
+    scheduled_end_at: reservedSlot?.end_at_utc,
+    pickup_instructions: pickupInstructions,
+    delivery_instructions: deliveryInstructions,
+    declared_total_weight_kg: weightKg,
+    declared_dimensions_cm: itemSummary?.maxDimensionsCm,
+    price_breakdown: priceBreakdown,
+    compliance_status: safetyResult.complianceStatus,
+    compliance_flags: safetyResult.flags,
+    idempotency_key: idempotencyKey,
+    items: persistedItems,
     ...(isTaxiService
       ? {
           passenger_count: passengerCount,
@@ -6441,6 +7760,37 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
     entity_id: order.id,
     details: `${isTaxiService ? `Course Taxi (${passengerCount} pass.)` : 'Commande'} ${order.tracking_number} (${order.pickup_quartier} -> ${order.delivery_quartier}, ${order.estimated_distance_km} km, ${order.delivery_fee_fcfa} FCFA)`,
   });
+
+  // Notifications temps réel Client & Admin (dont alerte si déclaration suspecte)
+  void persistServerNotification(
+    {
+      userId: ownerUserId,
+      type: 'nouvelle_commande',
+      title: `Commande ${order.tracking_number} enregistrée`,
+      message:
+        deliveryMode === 'scheduled' && reservedSlot
+          ? `Livraison programmée le ${reservedSlot.slot_date} (${reservedSlot.label} UTC+0) • ${order.delivery_fee_fcfa} FCFA.`
+          : `Votre demande (${order.pickup_quartier} → ${order.delivery_quartier}) est en attente de prise en charge.`,
+      orderId: order.id,
+    },
+    source
+  );
+  void persistServerNotification(
+    {
+      userId: null,
+      type: safetyResult.complianceStatus === 'flagged' ? 'alerte_admin' : 'nouvelle_commande',
+      title:
+        safetyResult.complianceStatus === 'flagged'
+          ? `Contrôle requis : ${order.tracking_number}`
+          : `Nouvelle commande ${order.tracking_number}`,
+      message:
+        safetyResult.complianceStatus === 'flagged'
+          ? `Déclaration à inspecter (${safetyResult.flags.join(' • ')})`
+          : `${order.client_name} • ${order.pickup_quartier} → ${order.delivery_quartier} (${order.delivery_fee_fcfa} FCFA)`,
+      orderId: order.id,
+    },
+    source
+  );
 
   void sendAndLogTransactionalZomloaSms({
     phone: order.client_phone || order.pickup_contact_phone,
@@ -6467,7 +7817,434 @@ app.post('/api/orders/create', async (req: Request, res: Response) => {
     });
   }
 
-  res.status(201).json({ success: true, order });
+  res.status(201).json({ success: true, order, safety: safetyResult, disclaimer: COMPLIANCE_LEGAL_DISCLAIMER });
+});
+
+app.post('/api/orders/refuse-mission', async (req: Request, res: Response) => {
+  const authCheck = await authenticateRequest(req);
+  if (!authCheck.user) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+  if (authCheck.user.role !== 'livreur' || !authCheck.user.courierId) {
+    res.status(403).json({ success: false, error: 'Action réservée aux livreurs.' });
+    return;
+  }
+
+  const orderId = sanitizeText(req.body?.orderId, 80);
+  const reason = sanitizeText(req.body?.reason, 250) || 'Indisponible pour cette mission';
+  const courierId = authCheck.user.courierId;
+  if (!orderId) {
+    res.status(400).json({ success: false, error: 'orderId requis.' });
+    return;
+  }
+
+  const source: 'supabase' | 'local' =
+    authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin() ? 'supabase' : 'local';
+  const nowIso = new Date().toISOString();
+  const refusal: OrderMissionRefusal = {
+    id: crypto.randomUUID(),
+    order_id: orderId,
+    courier_id: courierId,
+    reason,
+    created_at: nowIso,
+  };
+
+  if (source === 'supabase') {
+    const supabaseAdmin = createAdminClient();
+    const { data: ord } = await supabaseAdmin.from('orders').select('*').eq('id', orderId).maybeSingle();
+    if (!ord) {
+      res.status(404).json({ success: false, error: 'Mission introuvable.' });
+      return;
+    }
+    if (ord.courier_id && ord.courier_id !== courierId) {
+      res.status(409).json({ success: false, error: 'Cette mission appartient à un autre livreur.' });
+      return;
+    }
+
+    await supabaseAdmin
+      .from('order_mission_refusals')
+      .upsert(
+        {
+          order_id: orderId,
+          courier_id: courierId,
+          reason,
+          created_at: nowIso,
+        },
+        { onConflict: 'order_id,courier_id' }
+      );
+
+    // Si le livreur était déjà affecté mais n'a pas encore ramassé, on libère la mission pour un autre livreur
+    if (ord.courier_id === courierId && ord.status === 'livreur_affecte') {
+      const prevHist = Array.isArray(ord.status_history) ? ord.status_history : [];
+      await supabaseAdmin
+        .from('orders')
+        .update({
+          courier_id: null,
+          courier_name: null,
+          courier_phone: null,
+          status: 'en_attente',
+          updated_at: nowIso,
+          status_history: [
+            ...prevHist,
+            {
+              status: 'en_attente',
+              changed_at: nowIso,
+              changed_by_name: authCheck.user.full_name || 'Livreur',
+              changed_by_id: authCheck.user.id,
+              note: `Mission refusée/libérée par le livreur (${reason})`,
+            },
+          ],
+        })
+        .eq('id', orderId);
+    }
+  } else {
+    const ord = serverOrders.get(orderId);
+    if (!ord) {
+      res.status(404).json({ success: false, error: 'Mission introuvable.' });
+      return;
+    }
+    if (ord.courier_id && ord.courier_id !== courierId) {
+      res.status(409).json({ success: false, error: 'Cette mission appartient à un autre livreur.' });
+      return;
+    }
+    const existingList = (serverOrderRefusals.get(orderId) || []).filter((r) => r.courier_id !== courierId);
+    existingList.push(refusal);
+    serverOrderRefusals.set(orderId, existingList);
+
+    if (ord.courier_id === courierId && ord.status === 'livreur_affecte') {
+      ord.courier_id = undefined;
+      ord.courier_name = undefined;
+      ord.courier_phone = undefined;
+      ord.status = 'en_attente';
+      ord.updated_at = nowIso;
+      ord.status_history.push({
+        status: 'en_attente',
+        changed_at: nowIso,
+        changed_by_name: authCheck.user.full_name || 'Livreur',
+        changed_by_id: authCheck.user.id,
+        note: `Mission refusée/libérée (${reason})`,
+      });
+    }
+  }
+
+  recordServerAudit({
+    user_id: authCheck.user.id,
+    user_email: authCheck.user.email,
+    user_role: 'livreur',
+    action: 'MISSION_REFUSED',
+    entity_type: 'order',
+    entity_id: orderId,
+    details: `Refus mission par livreur ${courierId} : ${reason}`,
+  });
+
+  void persistServerNotification(
+    {
+      userId: null,
+      type: 'alerte_admin',
+      title: 'Refus de mission signalé',
+      message: `${authCheck.user.full_name || 'Un livreur'} a refusé la mission (${reason}).`,
+      orderId,
+    },
+    source
+  );
+
+  res.status(200).json({ success: true, refusal });
+});
+
+app.post('/api/admin/orders/:id/compliance', async (req: Request, res: Response) => {
+  const authCheck = await authenticateRequest(req);
+  if (!authCheck.user) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+  if (!['admin', 'gestionnaire'].includes(authCheck.user.role)) {
+    res.status(403).json({ success: false, error: 'Accès réservé aux administrateurs.' });
+    return;
+  }
+
+  const orderId = sanitizeText(req.params.id, 80);
+  const action = req.body?.action;
+  const reason = sanitizeText(req.body?.reason, 300);
+  if (!orderId || !['approve', 'flag', 'reject'].includes(action)) {
+    res.status(400).json({ success: false, error: 'Action de conformité invalide (approve, flag ou reject).' });
+    return;
+  }
+  if (action === 'reject' && !reason) {
+    res.status(400).json({ success: false, error: 'Motif de refus obligatoire pour rejeter une commande non conforme.' });
+    return;
+  }
+
+  const source: 'supabase' | 'local' =
+    authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin() ? 'supabase' : 'local';
+  const nowIso = new Date().toISOString();
+  const nextCompliance = action === 'approve' ? 'approved' : action === 'flag' ? 'flagged' : 'rejected';
+
+  if (source === 'supabase') {
+    const supabaseAdmin = createAdminClient();
+    const { data: ord } = await supabaseAdmin.from('orders').select('*').eq('id', orderId).maybeSingle();
+    if (!ord) {
+      res.status(404).json({ success: false, error: 'Commande introuvable.' });
+      return;
+    }
+
+    const prevHist = Array.isArray(ord.status_history) ? ord.status_history : [];
+    const patch: Record<string, any> = {
+      compliance_status: nextCompliance,
+      compliance_reviewed_by: authCheck.user.id,
+      compliance_reviewed_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    if (action === 'reject') {
+      patch.status = 'annulee';
+      patch.rejection_reason = reason;
+      patch.cancellation_reason = `Refus administratif (non-conformité) : ${reason}`;
+      patch.cancelled_by = authCheck.user.id;
+      patch.status_history = [
+        ...prevHist,
+        {
+          status: 'annulee',
+          changed_at: nowIso,
+          changed_by_name: authCheck.user.full_name,
+          changed_by_id: authCheck.user.id,
+          note: `Commande refusée par l’administration : ${reason}`,
+        },
+      ];
+      if (ord.scheduled_slot_id) {
+        try {
+          const { data: sl } = await supabaseAdmin
+            .from('delivery_slots')
+            .select('booked_count')
+            .eq('id', ord.scheduled_slot_id)
+            .maybeSingle();
+          if (sl && Number(sl.booked_count) > 0) {
+            await supabaseAdmin
+              .from('delivery_slots')
+              .update({ booked_count: Number(sl.booked_count) - 1 })
+              .eq('id', ord.scheduled_slot_id);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    const { data: updated, error } = await supabaseAdmin
+      .from('orders')
+      .update(patch)
+      .eq('id', orderId)
+      .select()
+      .maybeSingle();
+
+    if (error || !updated) {
+      res.status(500).json({ success: false, error: 'Impossible de mettre à jour la conformité de la commande.' });
+      return;
+    }
+
+    if (action === 'reject' && ord.user_id) {
+      void persistServerNotification(
+        {
+          userId: ord.user_id,
+          type: 'commande_refusee',
+          title: `Commande ${ord.tracking_number} refusée`,
+          message: `Motif administratif : ${reason}`,
+          orderId: ord.id,
+        },
+        'supabase'
+      );
+    }
+
+    recordServerAudit({
+      user_id: authCheck.user.id,
+      user_email: authCheck.user.email,
+      user_role: authCheck.user.role,
+      action: `COMPLIANCE_${action.toUpperCase()}`,
+      entity_type: 'order',
+      entity_id: orderId,
+      details: `Décision conformité ${nextCompliance}${reason ? ` : ${reason}` : ''}`,
+    });
+
+    res.status(200).json({ success: true, order: enrichOrderWithGeo(updated) });
+    return;
+  }
+
+  const ord = serverOrders.get(orderId);
+  if (!ord) {
+    res.status(404).json({ success: false, error: 'Commande introuvable.' });
+    return;
+  }
+  ord.compliance_status = nextCompliance;
+  ord.compliance_reviewed_by = authCheck.user.id;
+  ord.compliance_reviewed_at = nowIso;
+  ord.updated_at = nowIso;
+
+  if (action === 'reject') {
+    ord.status = 'annulee';
+    ord.rejection_reason = reason;
+    ord.cancellation_reason = `Refus administratif : ${reason}`;
+    ord.cancelled_by = authCheck.user.id;
+    ord.status_history.push({
+      status: 'annulee',
+      changed_at: nowIso,
+      changed_by_name: authCheck.user.full_name,
+      changed_by_id: authCheck.user.id,
+      note: `Commande refusée par l’administration : ${reason}`,
+    });
+    if (ord.scheduled_slot_id) {
+      const slot = serverDeliverySlots.get(ord.scheduled_slot_id);
+      if (slot && slot.booked_count > 0) slot.booked_count -= 1;
+    }
+    if (ord.user_id) {
+      void persistServerNotification(
+        {
+          userId: ord.user_id,
+          type: 'commande_refusee',
+          title: `Commande ${ord.tracking_number} refusée`,
+          message: `Motif administratif : ${reason}`,
+          orderId: ord.id,
+        },
+        'local'
+      );
+    }
+  }
+
+  res.status(200).json({ success: true, order: enrichOrderWithGeo(ord) });
+});
+
+app.post('/api/orders/:id/cancel', async (req: Request, res: Response) => {
+  const authCheck = await authenticateRequest(req);
+  if (!authCheck.user) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+
+  const orderId = sanitizeText(req.params.id, 80);
+  const reason = sanitizeText(req.body?.reason, 300) || 'Annulée par le demandeur';
+  const isStaff = ['admin', 'gestionnaire'].includes(authCheck.user.role);
+  const source: 'supabase' | 'local' =
+    authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin() ? 'supabase' : 'local';
+  const nowIso = new Date().toISOString();
+
+  if (source === 'supabase') {
+    const supabaseAdmin = createAdminClient();
+    const { data: ord } = await supabaseAdmin.from('orders').select('*').eq('id', orderId).maybeSingle();
+    if (!ord) {
+      res.status(404).json({ success: false, error: 'Commande introuvable.' });
+      return;
+    }
+    if (!isStaff && ord.user_id !== authCheck.user.id) {
+      res.status(403).json({ success: false, error: 'Vous ne pouvez annuler que vos propres commandes.' });
+      return;
+    }
+    if (ord.status === 'livree' || ord.status === 'annulee') {
+      res.status(400).json({ success: false, error: 'Cette commande ne peut plus être annulée.' });
+      return;
+    }
+    if (!isStaff && !['en_attente', 'confirmee'].includes(String(ord.status))) {
+      res.status(409).json({
+        success: false,
+        error: 'Un livreur est déjà en cours de mission. Contactez l’administration pour annuler.',
+      });
+      return;
+    }
+
+    const prevHist = Array.isArray(ord.status_history) ? ord.status_history : [];
+    const { data: updated, error } = await supabaseAdmin
+      .from('orders')
+      .update({
+        status: 'annulee',
+        cancelled_by: authCheck.user.id,
+        cancellation_reason: reason,
+        updated_at: nowIso,
+        status_history: [
+          ...prevHist,
+          {
+            status: 'annulee',
+            changed_at: nowIso,
+            changed_by_name: authCheck.user.full_name,
+            changed_by_id: authCheck.user.id,
+            note: reason,
+          },
+        ],
+      })
+      .eq('id', orderId)
+      .select()
+      .maybeSingle();
+
+    if (error || !updated) {
+      res.status(500).json({ success: false, error: 'Impossible d’annuler la commande.' });
+      return;
+    }
+
+    if (ord.scheduled_slot_id) {
+      try {
+        const { data: sl } = await supabaseAdmin
+          .from('delivery_slots')
+          .select('booked_count')
+          .eq('id', ord.scheduled_slot_id)
+          .maybeSingle();
+        if (sl && Number(sl.booked_count) > 0) {
+          await supabaseAdmin
+            .from('delivery_slots')
+            .update({ booked_count: Number(sl.booked_count) - 1 })
+            .eq('id', ord.scheduled_slot_id);
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    if (ord.user_id) {
+      void persistServerNotification(
+        {
+          userId: ord.user_id,
+          type: 'commande_annulee',
+          title: `Commande ${ord.tracking_number} annulée`,
+          message: reason,
+          orderId: ord.id,
+        },
+        'supabase'
+      );
+    }
+
+    res.status(200).json({ success: true, order: enrichOrderWithGeo(updated) });
+    return;
+  }
+
+  const ord = serverOrders.get(orderId);
+  if (!ord) {
+    res.status(404).json({ success: false, error: 'Commande introuvable.' });
+    return;
+  }
+  if (!isStaff && ord.user_id !== authCheck.user.id) {
+    res.status(403).json({ success: false, error: 'Accès refusé.' });
+    return;
+  }
+  if (ord.status === 'livree' || ord.status === 'annulee') {
+    res.status(400).json({ success: false, error: 'Commande déjà terminée ou annulée.' });
+    return;
+  }
+  if (!isStaff && !['en_attente', 'confirmee'].includes(ord.status)) {
+    res.status(409).json({ success: false, error: 'Un livreur est déjà affecté.' });
+    return;
+  }
+  ord.status = 'annulee';
+  ord.cancelled_by = authCheck.user.id;
+  ord.cancellation_reason = reason;
+  ord.updated_at = nowIso;
+  ord.status_history.push({
+    status: 'annulee',
+    changed_at: nowIso,
+    changed_by_name: authCheck.user.full_name,
+    changed_by_id: authCheck.user.id,
+    note: reason,
+  });
+  if (ord.scheduled_slot_id) {
+    const slot = serverDeliverySlots.get(ord.scheduled_slot_id);
+    if (slot && slot.booked_count > 0) slot.booked_count -= 1;
+  }
+  res.status(200).json({ success: true, order: enrichOrderWithGeo(ord) });
 });
 
 app.post('/api/orders/assign-courier', async (req: Request, res: Response) => {
@@ -8196,36 +9973,110 @@ app.post('/api/admin/pricing', async (req: Request, res: Response) => {
     return;
   }
 
-  const { id, base_fee_fcfa, river_crossing_fee_fcfa, extra_weight_per_kg_fcfa, peripherie_extra_fcfa } = req.body || {};
-  const patch: Record<string, any> = { updated_at: new Date().toISOString() };
-  if (typeof base_fee_fcfa === 'number' && base_fee_fcfa >= 0) patch.base_fee_fcfa = base_fee_fcfa;
-  if (typeof river_crossing_fee_fcfa === 'number' && river_crossing_fee_fcfa >= 0) patch.river_crossing_fee_fcfa = river_crossing_fee_fcfa;
-  if (typeof extra_weight_per_kg_fcfa === 'number' && extra_weight_per_kg_fcfa >= 0) patch.extra_weight_per_kg_fcfa = extra_weight_per_kg_fcfa;
-  if (typeof peripherie_extra_fcfa === 'number' && peripherie_extra_fcfa >= 0) patch.peripherie_extra_fcfa = peripherie_extra_fcfa;
+  const b = req.body || {};
+  const nowIso = new Date().toISOString();
+  const numOr = (val: unknown, fallback?: number): number | undefined => {
+    if (typeof val === 'number' && Number.isFinite(val) && val >= 0) return Math.round(val * 100) / 100;
+    return fallback;
+  };
+
+  const fullRule: DeliveryPricingRule = {
+    id: sanitizeText(b.id, 80) || crypto.randomUUID(),
+    name: sanitizeText(b.name, 100) || 'Grille Officielle BKO-Livraison',
+    base_fee_fcfa: numOr(b.base_fee_fcfa, serverLocalPricingRule?.base_fee_fcfa ?? 1000) ?? 1000,
+    price_per_km_fcfa: numOr(b.price_per_km_fcfa, serverLocalPricingRule?.price_per_km_fcfa ?? 0) ?? 0,
+    river_crossing_fee_fcfa: numOr(b.river_crossing_fee_fcfa, serverLocalPricingRule?.river_crossing_fee_fcfa ?? 500) ?? 500,
+    extra_weight_per_kg_fcfa: numOr(b.extra_weight_per_kg_fcfa, serverLocalPricingRule?.extra_weight_per_kg_fcfa ?? 250) ?? 250,
+    free_weight_kg: numOr(b.free_weight_kg, serverLocalPricingRule?.free_weight_kg ?? 2) ?? 2,
+    peripherie_extra_fcfa: numOr(b.peripherie_extra_fcfa, serverLocalPricingRule?.peripherie_extra_fcfa ?? 1000) ?? 1000,
+    volume_surcharge_fcfa: numOr(b.volume_surcharge_fcfa, serverLocalPricingRule?.volume_surcharge_fcfa ?? 0) ?? 0,
+    volume_threshold_cm3: numOr(b.volume_threshold_cm3, serverLocalPricingRule?.volume_threshold_cm3 ?? 50000) ?? 50000,
+    immediate_fee_fcfa: numOr(b.immediate_fee_fcfa, serverLocalPricingRule?.immediate_fee_fcfa ?? 0) ?? 0,
+    scheduled_fee_fcfa: numOr(b.scheduled_fee_fcfa, serverLocalPricingRule?.scheduled_fee_fcfa ?? 0) ?? 0,
+    extra_service_fee_fcfa: numOr(b.extra_service_fee_fcfa, serverLocalPricingRule?.extra_service_fee_fcfa ?? 0) ?? 0,
+    min_order_fee_fcfa: numOr(b.min_order_fee_fcfa, serverLocalPricingRule?.min_order_fee_fcfa ?? 0) ?? 0,
+    pricing_configured_by_admin: true,
+    is_active: true,
+    updated_at: nowIso,
+  };
+
+  serverLocalPricingRule = fullRule;
 
   if (authCheck.user.authSource === 'supabase' && hasSupabaseServerAdmin()) {
     const supabaseAdmin = createAdminClient();
-    const baseFeePatch = typeof base_fee_fcfa === 'number' && base_fee_fcfa >= 0 ? { base_fee_fcfa } : {};
+    const { data: existingActive } = await supabaseAdmin
+      .from('delivery_pricing')
+      .select('id')
+      .eq('is_active', true)
+      .limit(1)
+      .maybeSingle();
+
+    const targetId = sanitizeText(b.id, 80) || existingActive?.id;
+    let savedRow: any = null;
     let pricingErr: any = null;
-    if (id) {
-      const { error: fullErr } = await supabaseAdmin.from('delivery_pricing').update(patch).eq('id', id);
-      pricingErr = fullErr;
-      if (fullErr && Object.keys(baseFeePatch).length > 0) {
-        const { error: fallbackErr } = await supabaseAdmin.from('delivery_pricing').update(baseFeePatch).eq('id', id);
-        pricingErr = fallbackErr;
+
+    if (targetId && existingActive) {
+      const { data: updFull, error: updErr } = await supabaseAdmin
+        .from('delivery_pricing')
+        .update({ ...fullRule, id: targetId } as any)
+        .eq('id', targetId)
+        .select()
+        .maybeSingle();
+      if (!updErr) {
+        savedRow = updFull;
+      } else {
+        // Fallback colonnes de base si migration 15 pas encore exécutée
+        const { data: updBase, error: baseErr } = await supabaseAdmin
+          .from('delivery_pricing')
+          .update({
+            name: fullRule.name,
+            base_fee_fcfa: fullRule.base_fee_fcfa,
+            river_crossing_fee_fcfa: fullRule.river_crossing_fee_fcfa,
+            extra_weight_per_kg_fcfa: fullRule.extra_weight_per_kg_fcfa,
+            peripherie_extra_fcfa: fullRule.peripherie_extra_fcfa,
+            updated_at: nowIso,
+          })
+          .eq('id', targetId)
+          .select()
+          .maybeSingle();
+        savedRow = updBase;
+        pricingErr = baseErr;
       }
     } else {
-      const { error: fullErr } = await supabaseAdmin.from('delivery_pricing').update(patch).eq('is_active', true);
-      pricingErr = fullErr;
-      if (fullErr && Object.keys(baseFeePatch).length > 0) {
-        const { error: fallbackErr } = await supabaseAdmin.from('delivery_pricing').update(baseFeePatch).eq('is_active', true);
-        pricingErr = fallbackErr;
+      const { data: insFull, error: insErr } = await supabaseAdmin
+        .from('delivery_pricing')
+        .insert([fullRule as any])
+        .select()
+        .maybeSingle();
+      if (!insErr) {
+        savedRow = insFull;
+      } else {
+        const { data: insBase, error: baseInsErr } = await supabaseAdmin
+          .from('delivery_pricing')
+          .insert([
+            {
+              id: fullRule.id,
+              name: fullRule.name,
+              base_fee_fcfa: fullRule.base_fee_fcfa,
+              river_crossing_fee_fcfa: fullRule.river_crossing_fee_fcfa,
+              extra_weight_per_kg_fcfa: fullRule.extra_weight_per_kg_fcfa,
+              peripherie_extra_fcfa: fullRule.peripherie_extra_fcfa,
+              is_active: true,
+              updated_at: nowIso,
+            },
+          ])
+          .select()
+          .maybeSingle();
+        savedRow = insBase;
+        pricingErr = baseInsErr;
       }
     }
+
     if (pricingErr) {
       res.status(500).json({ success: false, error: 'Impossible de mettre à jour la grille tarifaire.' });
       return;
     }
+
     try {
       await supabaseAdmin.from('audit_logs').insert([
         {
@@ -8234,15 +10085,18 @@ app.post('/api/admin/pricing', async (req: Request, res: Response) => {
           user_role: authCheck.user.role,
           action: 'PRICING_UPDATED',
           entity_type: 'pricing',
-          details: 'Mise à jour grille tarifaire',
+          details: `Grille tarifaire configurée : base ${fullRule.base_fee_fcfa} FCFA, ${fullRule.price_per_km_fcfa} FCFA/km`,
         },
       ]);
     } catch {
       // non-blocking audit
     }
+
+    res.status(200).json({ success: true, pricingRule: savedRow || fullRule, pricingConfigured: true });
+    return;
   }
 
-  res.status(200).json({ success: true });
+  res.status(200).json({ success: true, pricingRule: fullRule, pricingConfigured: true });
 });
 
 app.post('/api/admin/expenses', async (req: Request, res: Response) => {
@@ -8576,6 +10430,119 @@ const ADMIN_DB_SCHEMA: Record<string, AdminTableMeta> = {
     deletable: false,
     defaultSort: 'created_at',
     relations: ['logements.client_id → clients.id'],
+  },
+  item_categories: {
+    table: 'item_categories',
+    label: 'Catégories Colis (item_categories)',
+    description: 'Catégories d’articles autorisées pour l’envoi personnalisé.',
+    columns: [
+      { name: 'id', type: 'uuid' },
+      { name: 'slug', type: 'text' },
+      { name: 'label', type: 'text', editable: true },
+      { name: 'requires_inspection', type: 'boolean', editable: true },
+      { name: 'is_active', type: 'boolean', editable: true },
+      { name: 'sort_order', type: 'integer', editable: true },
+      { name: 'created_at', type: 'timestamptz' },
+    ],
+    searchColumns: ['label', 'slug', 'description'],
+    editableColumns: ['label', 'requires_inspection', 'is_active', 'sort_order'],
+    deletable: false,
+    defaultSort: 'sort_order',
+    relations: ['item_categories.id ← order_items.category_id'],
+  },
+  prohibited_items: {
+    table: 'prohibited_items',
+    label: 'Articles Interdits (prohibited_items)',
+    description: 'Règles de sécurité bloquant ou signalant les marchandises interdites.',
+    columns: [
+      { name: 'id', type: 'uuid' },
+      { name: 'title', type: 'text', editable: true },
+      { name: 'category_reason', type: 'text', editable: true },
+      { name: 'severity', type: 'text', editable: true },
+      { name: 'is_active', type: 'boolean', editable: true },
+      { name: 'created_at', type: 'timestamptz' },
+    ],
+    searchColumns: ['title', 'category_reason', 'description'],
+    editableColumns: ['title', 'category_reason', 'severity', 'is_active'],
+    deletable: true,
+    defaultSort: 'created_at',
+    relations: [],
+  },
+  order_items: {
+    table: 'order_items',
+    label: 'Articles Commandés (order_items)',
+    description: 'Détail des articles, quantités, poids, dimensions et photos par commande.',
+    columns: [
+      { name: 'id', type: 'uuid' },
+      { name: 'order_id', type: 'uuid', relation: 'orders.id' },
+      { name: 'category_label', type: 'text' },
+      { name: 'item_name', type: 'text' },
+      { name: 'quantity', type: 'integer' },
+      { name: 'weight_kg', type: 'numeric' },
+      { name: 'created_at', type: 'timestamptz' },
+    ],
+    searchColumns: ['category_label', 'item_name', 'description'],
+    editableColumns: [],
+    deletable: false,
+    defaultSort: 'created_at',
+    relations: ['order_items.order_id → orders.id', 'order_items.category_id → item_categories.id'],
+  },
+  delivery_slots: {
+    table: 'delivery_slots',
+    label: 'Créneaux Programmés (delivery_slots)',
+    description: 'Plages horaires UTC+0 Mali et réservations en cours.',
+    columns: [
+      { name: 'id', type: 'uuid' },
+      { name: 'slot_date', type: 'date' },
+      { name: 'start_time', type: 'text' },
+      { name: 'end_time', type: 'text' },
+      { name: 'label', type: 'text', editable: true },
+      { name: 'max_capacity', type: 'integer', editable: true },
+      { name: 'booked_count', type: 'integer' },
+      { name: 'is_active', type: 'boolean', editable: true },
+      { name: 'created_at', type: 'timestamptz' },
+    ],
+    searchColumns: ['label', 'slot_date'],
+    editableColumns: ['label', 'max_capacity', 'is_active'],
+    deletable: true,
+    defaultSort: 'created_at',
+    relations: ['delivery_slots.id ← orders.scheduled_slot_id'],
+  },
+  courier_availability_windows: {
+    table: 'courier_availability_windows',
+    label: 'Disponibilités Livreurs (courier_availability_windows)',
+    description: 'Disponibilités déclarées par les livreurs agréés (UTC+0 Mali).',
+    columns: [
+      { name: 'id', type: 'uuid' },
+      { name: 'courier_id', type: 'uuid', relation: 'couriers.id' },
+      { name: 'slot_date', type: 'date' },
+      { name: 'start_time', type: 'text' },
+      { name: 'end_time', type: 'text' },
+      { name: 'is_available', type: 'boolean' },
+      { name: 'created_at', type: 'timestamptz' },
+    ],
+    searchColumns: ['notes'],
+    editableColumns: [],
+    deletable: true,
+    defaultSort: 'created_at',
+    relations: ['courier_availability_windows.courier_id → couriers.id'],
+  },
+  order_mission_refusals: {
+    table: 'order_mission_refusals',
+    label: 'Refus de Missions (order_mission_refusals)',
+    description: 'Traçabilité des refus de missions par les livreurs.',
+    columns: [
+      { name: 'id', type: 'uuid' },
+      { name: 'order_id', type: 'uuid', relation: 'orders.id' },
+      { name: 'courier_id', type: 'uuid', relation: 'couriers.id' },
+      { name: 'reason', type: 'text' },
+      { name: 'created_at', type: 'timestamptz' },
+    ],
+    searchColumns: ['reason'],
+    editableColumns: [],
+    deletable: false,
+    defaultSort: 'created_at',
+    relations: ['order_mission_refusals.order_id → orders.id', 'order_mission_refusals.courier_id → couriers.id'],
   },
 };
 

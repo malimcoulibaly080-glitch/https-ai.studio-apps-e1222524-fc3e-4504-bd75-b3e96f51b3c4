@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { app, seedTestAdminForE2e } from '../../server';
+import { app, seedTestAdminForE2e, setTestPricingRuleForE2e } from '../../server';
 import {
   canAccessSpace,
   getAllowedSpaceForRole,
@@ -847,7 +847,7 @@ test('E2E HTTP Lifecycle & Security Hardening Tests (Auth, RBAC, RLS isolation, 
 
     const adminPricingOk = await post(
       '/api/admin/pricing',
-      { base_fee_fcfa: 1000 },
+      { base_fee_fcfa: 1000, river_crossing_fee_fcfa: 1000 },
       adminToken
     );
     assert.equal(adminPricingOk.status, 200);
@@ -1771,7 +1771,429 @@ test('E2E HTTP Lifecycle & Security Hardening Tests (Auth, RBAC, RLS isolation, 
     const putCfgJson = await putCfgHttp.json();
     assert.equal(putCfgJson.config.gps_stale_threshold_seconds, 240);
     assert.equal(putCfgJson.config.max_failed_logins_window, 6);
+
+    // 30. MODULES 1 À 10 : Envoi personnalisé, Photos, Tarification réelle, Sécurité articles, Planification UTC+0 Mali, Conflit créneau, Refus livreur & Annulation
+    const client2Token = cli2EmailLogin.data.token as string;
+    const tinyPngDataUrl =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+
+    // RBAC strict : client et livreur bloqués sur les endpoints admin catalogue / créneaux / conformité
+    const cliCatForbidden = await post('/api/admin/categories', { label: 'Pirate' }, clientToken);
+    assert.equal(cliCatForbidden.status, 403);
+    const courSlotForbidden = await post(
+      '/api/admin/slots',
+      { slot_date: '2030-05-15', start_time: '09:00', end_time: '11:00', max_capacity: 2 },
+      c1Token
+    );
+    assert.equal(courSlotForbidden.status, 403);
+
+    // Tarifs non configurés -> devis indique configured:false et création personnalisée bloquée (422 PRICING_NOT_CONFIGURED)
+    setTestPricingRuleForE2e(null);
+    const unconfiguredQuoteRes = await post(
+      '/api/orders/quote',
+      {
+        pickup_commune: 'Commune IV',
+        delivery_commune: 'Commune V',
+        delivery_mode: 'immediate',
+        items: [
+          {
+            category_id: 'cat-documents-dossiers',
+            category_label: 'Documents et dossiers',
+            is_custom_item: false,
+            item_name: 'Contrats signés',
+            quantity: 1,
+            description: 'Dossier A4 scellé',
+            weight_kg: 1,
+            photo_paths: [],
+          },
+        ],
+      },
+      clientToken
+    );
+    assert.equal(unconfiguredQuoteRes.status, 200);
+    assert.equal(unconfiguredQuoteRes.data.configured, false);
+
+    const blockedUnconfiguredCreate = await post(
+      '/api/orders/create',
+      {
+        pickup_commune: 'Commune IV',
+        pickup_quartier: 'Hamdallaye ACI 2000',
+        pickup_address: 'Place CAN',
+        pickup_contact_name: 'Aminata Diallo',
+        pickup_contact_phone: '+223 76 44 55 66',
+        delivery_commune: 'Commune V',
+        delivery_quartier: 'Badalabougou',
+        delivery_address: 'Rue 14',
+        delivery_contact_name: 'Oumar Keita',
+        delivery_contact_phone: '+223 66 55 44 33',
+        delivery_mode: 'immediate',
+        items: [
+          {
+            category_id: 'cat-documents-dossiers',
+            category_label: 'Documents et dossiers',
+            is_custom_item: false,
+            item_name: 'Contrats signés',
+            quantity: 1,
+            description: 'Dossier A4 scellé',
+            weight_kg: 1,
+            photo_paths: [],
+          },
+        ],
+      },
+      clientToken
+    );
+    assert.equal(blockedUnconfiguredCreate.status, 422);
+    assert.equal(blockedUnconfiguredCreate.data.error_code, 'PRICING_NOT_CONFIGURED');
+
+    // Admin configure les tarifs réels
+    const adminPricingRes = await post(
+      '/api/admin/pricing',
+      {
+        name: 'Tarif Réel Bamako 2026',
+        base_fee_fcfa: 1500,
+        price_per_km_fcfa: 100,
+        river_crossing_fee_fcfa: 500,
+        peripherie_extra_fcfa: 1000,
+        free_weight_kg: 2,
+        extra_weight_per_kg_fcfa: 300,
+        volume_threshold_cm3: 50000,
+        volume_surcharge_fcfa: 400,
+        immediate_fee_fcfa: 0,
+        scheduled_fee_fcfa: 250,
+        extra_service_fee_fcfa: 150,
+        min_order_fee_fcfa: 2000,
+      },
+      adminToken
+    );
+    assert.equal(adminPricingRes.status, 200);
+    assert.equal(adminPricingRes.data.pricingConfigured, true);
+
+    // Upload photo colis PNG valide + rejet SVG
+    const svgRejectRes = await post(
+      '/api/orders/upload-photo',
+      { dataUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' },
+      clientToken
+    );
+    assert.equal(svgRejectRes.status, 400);
+
+    const pngUploadRes = await post(
+      '/api/orders/upload-photo',
+      { dataUrl: tinyPngDataUrl },
+      clientToken
+    );
+    assert.equal(pngUploadRes.status, 201);
+    assert.ok(pngUploadRes.data.path);
+    const uploadedPhotoPath = pngUploadRes.data.path as string;
+
+    // Devis réel avec distance_km=6, 4kg (>2kg => 2*300=600), volume 60000 (>50000 => +400), Commune IV->V (+500), scheduled (+250), extra (+150) => 4000 FCFA
+    const configuredQuoteRes = await post(
+      '/api/orders/quote',
+      {
+        pickup_commune: 'Commune IV',
+        delivery_commune: 'Commune V',
+        distance_km: 6,
+        delivery_mode: 'scheduled',
+        items: [
+          {
+            category_id: 'cat-telephones-accessoires',
+            category_label: 'Téléphones et accessoires',
+            is_custom_item: false,
+            item_name: 'Smartphone scellé',
+            quantity: 1,
+            description: 'Téléphone neuf dans sa boîte',
+            weight_kg: 1.5,
+            length_cm: 20,
+            width_cm: 10,
+            height_cm: 5,
+            photo_paths: [uploadedPhotoPath],
+          },
+          {
+            is_custom_item: true,
+            custom_item_name: 'Imprimante thermique',
+            quantity: 1,
+            description: 'Équipement bureautique protégé',
+            weight_kg: 2.5,
+            length_cm: 50,
+            width_cm: 40,
+            height_cm: 30, // 60 000 + 1 000 = 61 000 cm3
+            photo_paths: [],
+          },
+        ],
+      },
+      clientToken
+    );
+    assert.equal(configuredQuoteRes.status, 200);
+    assert.equal(configuredQuoteRes.data.configured, true);
+    assert.equal(configuredQuoteRes.data.breakdown.total_fcfa, 4000);
+
+    // Article interdit bloquant ("essence") -> 422 PROHIBITED_ITEM_DETECTED
+    const prohibitedOrderRes = await post(
+      '/api/orders/create',
+      {
+        pickup_commune: 'Commune IV',
+        pickup_quartier: 'Hamdallaye ACI 2000',
+        pickup_address: 'Place CAN',
+        pickup_contact_name: 'Aminata Diallo',
+        pickup_contact_phone: '+223 76 44 55 66',
+        delivery_commune: 'Commune V',
+        delivery_quartier: 'Badalabougou',
+        delivery_address: 'Rue 14',
+        delivery_contact_name: 'Oumar Keita',
+        delivery_contact_phone: '+223 66 55 44 33',
+        delivery_mode: 'immediate',
+        items: [
+          {
+            category_id: 'cat-autres-articles',
+            category_label: 'Autres articles',
+            is_custom_item: false,
+            item_name: 'Bidon carburant',
+            quantity: 1,
+            description: 'Bidon d essence 10L',
+            weight_kg: 10,
+            photo_paths: [],
+          },
+        ],
+      },
+      clientToken
+    );
+    assert.equal(prohibitedOrderRes.status, 422);
+    assert.equal(prohibitedOrderRes.data.error_code, 'PROHIBITED_ITEM_DETECTED');
+
+    // Création commande personnalisée multi-articles + "Autre chose" + photo + idempotency_key
+    const customIdemKey = `idem-${Date.now()}`;
+    const customPayload = {
+      idempotency_key: customIdemKey,
+      pickup_commune: 'Commune IV',
+      pickup_quartier: 'Hamdallaye ACI 2000',
+      pickup_address: 'Avenue du Mali, Immeuble Koulouba',
+      pickup_lat: 12.6392,
+      pickup_lng: -8.0029,
+      pickup_contact_name: 'Aminata Diallo',
+      pickup_contact_phone: '+223 76 44 55 66',
+      pickup_instructions: 'Appeler à la barrière avant d’entrer',
+      delivery_commune: 'Commune V',
+      delivery_quartier: 'Badalabougou',
+      delivery_address: 'Villa 22 près du Fleuve',
+      delivery_lat: 12.6075,
+      delivery_lng: -7.9912,
+      delivery_contact_name: 'Oumar Keita',
+      delivery_contact_phone: '+223 66 55 44 33',
+      delivery_instructions: 'Remettre uniquement au destinataire contre OTP',
+      estimated_distance_km: 6,
+      delivery_mode: 'immediate',
+      items: [
+        {
+          category_id: 'cat-documents-dossiers',
+          category_label: 'Documents et dossiers',
+          is_custom_item: false,
+          item_name: 'Dossier bancaire',
+          quantity: 1,
+          description: 'Enveloppe kraft scellée',
+          weight_kg: 1,
+          photo_paths: [uploadedPhotoPath],
+          courier_notes: 'Garder au sec',
+        },
+        {
+          is_custom_item: true,
+          custom_item_name: 'Coffret cadeau artisanal',
+          quantity: 1,
+          description: 'Boîte artisanale fragile',
+          weight_kg: 1,
+          length_cm: 30,
+          width_cm: 20,
+          height_cm: 10,
+          photo_paths: [],
+        },
+      ],
+    };
+
+    const customOrderRes = await post('/api/orders/create', customPayload, clientToken);
+    assert.equal(customOrderRes.status, 201);
+    const customOrder = customOrderRes.data.order;
+    assert.equal(customOrder.items.length, 2);
+    assert.equal(customOrder.pickup_instructions, 'Appeler à la barrière avant d’entrer');
+    assert.equal(customOrder.delivery_instructions, 'Remettre uniquement au destinataire contre OTP');
+
+    // Déduplication idempotente sur même client + idempotency_key
+    const dupOrderRes = await post('/api/orders/create', customPayload, clientToken);
+    assert.equal(dupOrderRes.status, 200);
+    assert.equal(dupOrderRes.data.deduplicated, true);
+    assert.equal(dupOrderRes.data.order.id, customOrder.id);
+
+    // Résolution sécurisée des URLs photo (propriétaire OK, autre client 403)
+    const ownerPhotoUrls = await post(
+      '/api/orders/photo-urls',
+      { orderId: customOrder.id, paths: [uploadedPhotoPath] },
+      clientToken
+    );
+    assert.equal(ownerPhotoUrls.status, 200);
+    assert.ok(ownerPhotoUrls.data.urls[uploadedPhotoPath]);
+
+    const otherClientPhotoDenied = await post(
+      '/api/orders/photo-urls',
+      { orderId: customOrder.id, paths: [uploadedPhotoPath] },
+      client2Token
+    );
+    assert.equal(otherClientPhotoDenied.status, 403);
+
+    // Commande à déclaration suspecte ("alcool") -> créée avec compliance_status === 'flagged', puis rejetée par l'admin
+    const flaggedOrderRes = await post(
+      '/api/orders/create',
+      {
+        pickup_commune: 'Commune IV',
+        pickup_quartier: 'Hamdallaye ACI 2000',
+        pickup_address: 'Place CAN',
+        pickup_contact_name: 'Aminata Diallo',
+        pickup_contact_phone: '+223 76 44 55 66',
+        delivery_commune: 'Commune IV',
+        delivery_quartier: 'Lafiabougou',
+        delivery_address: 'Rue 12',
+        delivery_contact_name: 'Oumar Keita',
+        delivery_contact_phone: '+223 66 55 44 33',
+        delivery_mode: 'immediate',
+        items: [
+          {
+            category_id: 'cat-cadeaux',
+            category_label: 'Cadeaux',
+            is_custom_item: false,
+            item_name: 'Panier de fête',
+            quantity: 1,
+            description: 'Panier avec bouteille d alcool offerte',
+            weight_kg: 2,
+            photo_paths: [],
+          },
+        ],
+      },
+      clientToken
+    );
+    assert.equal(flaggedOrderRes.status, 201);
+    assert.equal(flaggedOrderRes.data.order.compliance_status, 'flagged');
+
+    const adminRejectFlagged = await post(
+      `/api/admin/orders/${encodeURIComponent(flaggedOrderRes.data.order.id)}/compliance`,
+      { action: 'reject', reason: 'Contenu non conforme aux règles de transport' },
+      adminToken
+    );
+    assert.equal(adminRejectFlagged.status, 200);
+    assert.equal(adminRejectFlagged.data.order.compliance_status, 'rejected');
+    assert.equal(adminRejectFlagged.data.order.status, 'annulee');
+
+    // Planification UTC+0 Mali : création créneau admin -> 0 livreur disponible = refus réservation (409) -> dispo livreur -> 1 réservation OK, 2e en conflit (409 SLOT_CONFLICT)
+    const futureDate = '2030-06-20';
+    const slotCreateRes = await post(
+      '/api/admin/slots',
+      {
+        slot_date: futureDate,
+        start_time: '14:00',
+        end_time: '16:00',
+        label: 'Après-midi Bamako',
+        max_capacity: 1,
+        is_active: true,
+      },
+      adminToken
+    );
+    assert.equal(slotCreateRes.status, 201);
+    const createdSlotId = slotCreateRes.data.slot.id as string;
+
+    const availBeforeRes = await get(`/api/scheduling/availability?date=${futureDate}`, clientToken);
+    assert.equal(availBeforeRes.status, 200);
+    assert.equal(availBeforeRes.data.timezone, 'Africa/Bamako');
+    const slotBefore = availBeforeRes.data.slots.find((s: any) => s.id === createdSlotId);
+    assert.equal(slotBefore.available_couriers_count, 0);
+    assert.equal(slotBefore.is_bookable, false);
+
+    const noCourierScheduledRes = await post(
+      '/api/orders/create',
+      {
+        ...customPayload,
+        idempotency_key: undefined,
+        delivery_mode: 'scheduled',
+        scheduled_slot_id: createdSlotId,
+      },
+      clientToken
+    );
+    assert.equal(noCourierScheduledRes.status, 409);
+    assert.equal(noCourierScheduledRes.data.error_code, 'SLOT_CONFLICT');
+
+    // Livreur approuvé (courier1) déclare sa disponibilité sur le créneau
+    const courierAvailRes = await post(
+      '/api/courier/availability',
+      {
+        slot_date: futureDate,
+        start_time: '13:30',
+        end_time: '17:00',
+        is_available: true,
+        notes: 'Disponible Commune IV et V',
+      },
+      c1Token
+    );
+    assert.equal(courierAvailRes.status, 200);
+
+    const availAfterRes = await get(`/api/scheduling/availability?date=${futureDate}`, clientToken);
+    assert.equal(availAfterRes.status, 200);
+    const slotAfter = availAfterRes.data.slots.find((s: any) => s.id === createdSlotId);
+    assert.equal(slotAfter.available_couriers_count, 1);
+    assert.equal(slotAfter.remaining_capacity, 1);
+    assert.equal(slotAfter.is_bookable, true);
+
+    // Deux réservations concurrentes sur capacité = 1 -> exactement une réussit (201) et l'autre reçoit 409 SLOT_CONFLICT
+    const [sched1, sched2] = await Promise.all([
+      post(
+        '/api/orders/create',
+        {
+          ...customPayload,
+          idempotency_key: `sched-a-${Date.now()}`,
+          delivery_mode: 'scheduled',
+          scheduled_slot_id: createdSlotId,
+        },
+        clientToken
+      ),
+      post(
+        '/api/orders/create',
+        {
+          ...customPayload,
+          idempotency_key: `sched-b-${Date.now()}`,
+          delivery_mode: 'scheduled',
+          scheduled_slot_id: createdSlotId,
+        },
+        client2Token
+      ),
+    ]);
+    const schedStatuses = [sched1.status, sched2.status].sort((a, b) => a - b);
+    assert.deepEqual(schedStatuses, [201, 409]);
+    const wonSchedOrder = sched1.status === 201 ? sched1.data.order : sched2.data.order;
+
+    // Refus mission par livreur + annulation par client propriétaire uniquement
+    const courierRefuseRes = await post(
+      '/api/orders/refuse-mission',
+      { orderId: customOrder.id, reason: 'Moto en maintenance temporaire' },
+      c1Token
+    );
+    assert.equal(courierRefuseRes.status, 200);
+
+    const otherClientCancelDenied = await post(
+      `/api/orders/${encodeURIComponent(customOrder.id)}/cancel`,
+      { reason: 'Tentative tiers' },
+      client2Token
+    );
+    assert.equal(otherClientCancelDenied.status, 403);
+
+    const ownerCancelSchedRes = await post(
+      `/api/orders/${encodeURIComponent(wonSchedOrder.id)}/cancel`,
+      { reason: 'Reporté par le client' },
+      wonSchedOrder.user_id === cliReg.data.profile.id ? clientToken : client2Token
+    );
+    assert.equal(ownerCancelSchedRes.status, 200);
+    assert.equal(ownerCancelSchedRes.data.order.status, 'annulee');
+
+    // Vérifier que l'annulation a libéré la place du créneau
+    const availFreedRes = await get(`/api/scheduling/availability?date=${futureDate}`, clientToken);
+    const slotFreed = availFreedRes.data.slots.find((s: any) => s.id === createdSlotId);
+    assert.equal(slotFreed.remaining_capacity, 1);
+
+    setTestPricingRuleForE2e(undefined);
   } finally {
+    setTestPricingRuleForE2e(undefined);
     if (prevSmsWebhookUrl === undefined) {
       delete process.env.SMS_WEBHOOK_URL;
     } else {

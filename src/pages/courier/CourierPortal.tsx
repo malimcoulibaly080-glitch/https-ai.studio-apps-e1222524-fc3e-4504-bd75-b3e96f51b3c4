@@ -25,6 +25,8 @@ import {
   startCourierGpsTracking,
 } from '../../lib/nativeGps';
 import { DeliveryLiveMap } from '../../components/maps/DeliveryLiveMap';
+import { OrderPhotosViewer } from '../../components/orders/OrderPhotosViewer';
+import { formatMaliDateISO, getMaliNowParts } from '../../lib/scheduling';
 import {
   Bike,
   Clock,
@@ -49,8 +51,13 @@ import {
   Car,
   Package,
   Users,
+  CalendarClock,
+  Ban,
+  Flag,
+  Scale,
+  Ruler,
 } from 'lucide-react';
-import { Order, OrderServiceType } from '../../types';
+import { CourierAvailabilityWindow, Order, OrderServiceType } from '../../types';
 
 export const CourierPortal: React.FC = () => {
   const { currentUser, userCourierProfile, getAuthToken } = useAuth();
@@ -58,8 +65,12 @@ export const CourierPortal: React.FC = () => {
     orders,
     couriers,
     liveLocationsByCourierId,
+    orderRefusals,
+    courierAvailabilityWindows,
     updateOrderStatus,
     acceptMission,
+    refuseMission,
+    saveCourierAvailability,
     confirmDeliveryOtp,
     setCourierOnline,
     updateCourierLocation,
@@ -67,9 +78,19 @@ export const CourierPortal: React.FC = () => {
     refreshFromSupabase,
   } = useData();
 
-  const [activeTab, setActiveTab] = useState<'available' | 'active' | 'earnings'>('available');
+  const [activeTab, setActiveTab] = useState<'available' | 'active' | 'availability' | 'earnings'>('available');
   const [missionServiceFilter, setMissionServiceFilter] = useState<'all' | OrderServiceType>('all');
   const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [refusalTargetOrder, setRefusalTargetOrder] = useState<Order | null>(null);
+  const [refusalReason, setRefusalReason] = useState('');
+  const [refusalSubmitting, setRefusalSubmitting] = useState(false);
+
+  const [availDate, setAvailDate] = useState(() => formatMaliDateISO());
+  const [availStart, setAvailStart] = useState('08:00');
+  const [availEnd, setAvailEnd] = useState('18:00');
+  const [availIsAvailable, setAvailIsAvailable] = useState(true);
+  const [availNotes, setAvailNotes] = useState('');
+  const [availSaving, setAvailSaving] = useState(false);
   const [isGpsSharingEnabled, setIsGpsSharingEnabled] = useState(false);
   const [gpsNotice, setGpsNotice] = useState<string | null>(null);
   const [gpsMode, setGpsMode] = useState<'native-background' | 'web-foreground' | 'stopped' | 'error'>('stopped');
@@ -207,10 +228,22 @@ export const CourierPortal: React.FC = () => {
     ? getCoordinatesForZone(activeCourier.commune)
     : null;
 
-  // Available missions: only visible if courier is approved, sorted nearest-first when location is known!
+  const refusedOrderIds = new Set(
+    orderRefusals
+      .filter((r) => !activeCourier || r.courier_id === activeCourier.id)
+      .map((r) => r.order_id)
+  );
+
+  // Available missions: only visible if courier is approved, not rejected by compliance, and not refused by this courier
   const availableOrders = isApproved
     ? orders
-        .filter((o) => (o.status === 'en_attente' || o.status === 'confirmee') && !o.courier_id)
+        .filter(
+          (o) =>
+            (o.status === 'en_attente' || o.status === 'confirmee') &&
+            !o.courier_id &&
+            o.compliance_status !== 'rejected' &&
+            !refusedOrderIds.has(o.id)
+        )
         .sort((a, b) => {
           if (!courierCurrentCoords) return 0;
           const aPickup = isValidCoordinatePair(a.pickup_lat, a.pickup_lng)
@@ -222,6 +255,14 @@ export const CourierPortal: React.FC = () => {
           return haversineDistanceKm(courierCurrentCoords, aPickup) - haversineDistanceKm(courierCurrentCoords, bPickup);
         })
     : [];
+
+  const myAvailabilityWindows = activeCourier
+    ? courierAvailabilityWindows
+        .filter((w) => w.courier_id === activeCourier.id)
+        .sort((a, b) => `${a.slot_date}T${a.start_time}`.localeCompare(`${b.slot_date}T${b.start_time}`))
+    : [];
+
+  const maliNow = getMaliNowParts();
 
   // Active missions assigned to this courier
   const myActiveOrders = activeCourier
@@ -276,6 +317,74 @@ export const CourierPortal: React.FC = () => {
       setActionMessage({ type: 'error', text: result.message });
       void fetchWalletSummary();
     }
+  };
+
+  const handleOpenRefusalModal = (order: Order) => {
+    setRefusalTargetOrder(order);
+    setRefusalReason('');
+  };
+
+  const handleSubmitRefusal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!refusalTargetOrder) return;
+    setRefusalSubmitting(true);
+    setActionMessage(null);
+    const res = await refuseMission(refusalTargetOrder.id, refusalReason.trim() || undefined);
+    setRefusalSubmitting(false);
+    setActionMessage({
+      type: res.success ? 'success' : 'error',
+      text: res.message,
+    });
+    if (res.success) {
+      setRefusalTargetOrder(null);
+      setRefusalReason('');
+    }
+  };
+
+  const handleSaveAvailability = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeCourier) return;
+    setAvailSaving(true);
+    setActionMessage(null);
+    const res = await saveCourierAvailability({
+      slot_date: availDate,
+      start_time: availStart,
+      end_time: availEnd,
+      is_available: availIsAvailable,
+      notes: availNotes.trim() || undefined,
+      courierId: activeCourier.id,
+    });
+    setAvailSaving(false);
+    if (res.success) {
+      setAvailNotes('');
+      setActionMessage({
+        type: 'success',
+        text: `Disponibilité enregistrée pour le ${availDate} (${availStart}–${availEnd} UTC+0 Mali).`,
+      });
+    } else {
+      setActionMessage({
+        type: 'error',
+        text: res.error || 'Impossible d’enregistrer cette disponibilité.',
+      });
+    }
+  };
+
+  const handleToggleWindowAvailability = async (w: CourierAvailabilityWindow) => {
+    if (!activeCourier) return;
+    const res = await saveCourierAvailability({
+      slot_date: w.slot_date,
+      start_time: w.start_time,
+      end_time: w.end_time,
+      is_available: !w.is_available,
+      notes: w.notes,
+      courierId: activeCourier.id,
+    });
+    setActionMessage({
+      type: res.success ? 'success' : 'error',
+      text: res.success
+        ? `Créneau ${w.slot_date} (${w.start_time}–${w.end_time}) marqué ${!w.is_available ? 'disponible' : 'indisponible'}.`
+        : res.error || 'Erreur lors de la mise à jour du créneau.',
+    });
   };
 
   const handleOpenOtpModal = (order: Order) => {
@@ -598,6 +707,19 @@ export const CourierPortal: React.FC = () => {
 
               <button
                 type="button"
+                onClick={() => setActiveTab('availability')}
+                className={`min-h-[44px] shrink-0 whitespace-nowrap flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition ${
+                  activeTab === 'availability'
+                    ? 'bg-[#FF4D00] text-white shadow-md shadow-orange-950/50'
+                    : 'text-zinc-300 hover:text-white hover:bg-zinc-800/70'
+                }`}
+              >
+                <CalendarClock className="w-4 h-4" />
+                <span>Mes Dispos ({myAvailabilityWindows.filter((w) => w.is_available).length})</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setActiveTab('earnings')}
                 className={`min-h-[44px] shrink-0 whitespace-nowrap flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition ${
                   activeTab === 'earnings'
@@ -806,6 +928,25 @@ export const CourierPortal: React.FC = () => {
                                   Colis
                                 </span>
                               )}
+                              {ord.delivery_mode === 'scheduled' ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-sky-50 border border-sky-200 text-sky-700 text-[11px] font-extrabold">
+                                  <CalendarClock className="w-3 h-3" />
+                                  Programmée · {ord.scheduled_date || ''}{' '}
+                                  {ord.scheduled_start_at && ord.scheduled_end_at
+                                    ? `${ord.scheduled_start_at.slice(11, 16)}–${ord.scheduled_end_at.slice(11, 16)}`
+                                    : ''}{' '}
+                                  (UTC+0)
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-bold">
+                                  Immédiate
+                                </span>
+                              )}
+                              {ord.compliance_status === 'flagged' && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-800 text-[11px] font-extrabold">
+                                  <Flag className="w-3 h-3" /> Vigilance contenu
+                                </span>
+                              )}
                             </div>
                             <p className="text-sm text-zinc-950 font-extrabold mt-1 leading-snug">
                               {ordInfo.cleanDescription ||
@@ -823,6 +964,49 @@ export const CourierPortal: React.FC = () => {
                             </span>
                           </div>
                         </div>
+
+                        {/* Custom parcel items & photos */}
+                        {ord.items && ord.items.length > 0 && (
+                          <div className="rounded-2xl bg-zinc-50 border border-zinc-200 p-3.5 space-y-2.5 text-xs">
+                            <div className="text-[11px] font-extrabold uppercase tracking-wider text-zinc-600">
+                              Articles déclarés ({ord.items.length})
+                            </div>
+                            <div className="space-y-1.5">
+                              {ord.items.map((item, idx) => (
+                                <div key={item.id || idx} className="bg-white border border-zinc-200 rounded-xl p-2.5 space-y-1">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="font-bold text-zinc-950">
+                                      {item.quantity}× {item.is_custom_item && item.custom_item_name ? item.custom_item_name : item.item_name}
+                                    </span>
+                                    {item.category_label && (
+                                      <span className="text-[10px] font-semibold text-zinc-500">{item.category_label}</span>
+                                    )}
+                                  </div>
+                                  {item.description && <p className="text-[11px] text-zinc-600">{item.description}</p>}
+                                  <div className="flex flex-wrap items-center gap-3 text-[10px] text-zinc-500 font-mono">
+                                    {item.weight_kg ? (
+                                      <span className="inline-flex items-center gap-1">
+                                        <Scale className="w-3 h-3 text-[#FF4D00]" /> {item.weight_kg} kg
+                                      </span>
+                                    ) : null}
+                                    {(item.length_cm || item.width_cm || item.height_cm) ? (
+                                      <span className="inline-flex items-center gap-1">
+                                        <Ruler className="w-3 h-3 text-[#FF4D00]" />
+                                        {item.length_cm || 0}×{item.width_cm || 0}×{item.height_cm || 0} cm
+                                      </span>
+                                    ) : null}
+                                    {item.courier_notes && (
+                                      <span className="font-sans text-amber-800 font-semibold">
+                                        Note : {item.courier_notes}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                            <OrderPhotosViewer orderId={ord.id} items={ord.items} />
+                          </div>
+                        )}
 
                         {/* Metrics & map toggle bar */}
                         <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 bg-zinc-950 text-white rounded-2xl text-xs">
@@ -878,6 +1062,11 @@ export const CourierPortal: React.FC = () => {
                               {ordInfo.isTaxi ? 'Prise en charge Passager' : 'Ramassage'} · {ord.pickup_commune} ({ord.pickup_quartier})
                             </span>
                             <p className="text-zinc-800 font-medium mt-1">{ord.pickup_address}</p>
+                            {ord.pickup_instructions && (
+                              <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-2.5 py-1.5 mt-1.5 font-semibold">
+                                Instructions récupération : {ord.pickup_instructions}
+                              </p>
+                            )}
                           </div>
                           <div className="p-3 bg-zinc-50 rounded-2xl border border-zinc-200">
                             <span className="text-emerald-700 font-extrabold flex items-center gap-1.5 text-[11px] uppercase tracking-wider">
@@ -885,6 +1074,11 @@ export const CourierPortal: React.FC = () => {
                               {ordInfo.isTaxi ? 'Destination Passager' : 'Livraison'} · {ord.delivery_commune} ({ord.delivery_quartier})
                             </span>
                             <p className="text-zinc-800 font-medium mt-1">{ord.delivery_address}</p>
+                            {ord.delivery_instructions && (
+                              <p className="text-[11px] text-sky-800 bg-sky-50 border border-sky-200 rounded-xl px-2.5 py-1.5 mt-1.5 font-semibold">
+                                Instructions livraison : {ord.delivery_instructions}
+                              </p>
+                            )}
                           </div>
                         </div>
 
@@ -904,19 +1098,28 @@ export const CourierPortal: React.FC = () => {
                         </div>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() => handleAccept(ord.id)}
-                        className="w-full min-h-[52px] py-3 px-4 bg-[#FF4D00] hover:bg-orange-500 text-white font-extrabold rounded-2xl text-sm transition shadow-lg shadow-orange-950/25 flex items-center justify-center gap-2 active:scale-[0.98]"
-                      >
-                        {ordInfo.isTaxi ? <Car className="w-4 h-4" /> : <Bike className="w-4 h-4" />}
-                        <span className="font-mono tabular-nums">
-                          {ordInfo.isTaxi
-                            ? `Accepter la course Taxi (+${formatFCFA(courierCommission)})`
-                            : `Accepter la mission (+${formatFCFA(courierCommission)})`}
-                        </span>
-                        <ArrowRight className="w-4 h-4" />
-                      </button>
+                      <div className="flex flex-col sm:flex-row items-stretch gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenRefusalModal(ord)}
+                          className="min-h-[52px] px-4 py-3 bg-zinc-100 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-300 border border-zinc-300 text-zinc-700 font-bold rounded-2xl text-xs transition flex items-center justify-center gap-1.5 shrink-0"
+                        >
+                          <Ban className="w-4 h-4" /> Refuser
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleAccept(ord.id)}
+                          className="flex-1 min-h-[52px] py-3 px-4 bg-[#FF4D00] hover:bg-orange-500 text-white font-extrabold rounded-2xl text-sm transition shadow-lg shadow-orange-950/25 flex items-center justify-center gap-2 active:scale-[0.98]"
+                        >
+                          {ordInfo.isTaxi ? <Car className="w-4 h-4" /> : <Bike className="w-4 h-4" />}
+                          <span className="font-mono tabular-nums">
+                            {ordInfo.isTaxi
+                              ? `Accepter la course Taxi (+${formatFCFA(courierCommission)})`
+                              : `Accepter (+${formatFCFA(courierCommission)})`}
+                          </span>
+                          <ArrowRight className="w-4 h-4" />
+                        </button>
+                      </div>
                     </article>
                   );
                 })}
@@ -1035,6 +1238,16 @@ export const CourierPortal: React.FC = () => {
                                 Colis
                               </span>
                             )}
+                            {ord.delivery_mode === 'scheduled' && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-sky-50 border border-sky-200 text-sky-700 text-[11px] font-extrabold">
+                                <CalendarClock className="w-3 h-3" />
+                                Programmée · {ord.scheduled_date || ''}{' '}
+                                {ord.scheduled_start_at && ord.scheduled_end_at
+                                  ? `${ord.scheduled_start_at.slice(11, 16)}–${ord.scheduled_end_at.slice(11, 16)}`
+                                  : ''}{' '}
+                                (UTC+0)
+                              </span>
+                            )}
                           </div>
                           <p className="text-sm text-zinc-950 font-extrabold mt-1">
                             {ordInfo.cleanDescription ||
@@ -1053,6 +1266,34 @@ export const CourierPortal: React.FC = () => {
                           </span>
                         </div>
                       </div>
+
+                      {ord.items && ord.items.length > 0 && (
+                        <div className="rounded-2xl bg-zinc-50 border border-zinc-200 p-3.5 space-y-2 text-xs">
+                          <div className="text-[11px] font-extrabold uppercase tracking-wider text-zinc-600">
+                            Articles à transporter ({ord.items.length})
+                          </div>
+                          <div className="space-y-1.5">
+                            {ord.items.map((item, idx) => (
+                              <div key={item.id || idx} className="bg-white border border-zinc-200 rounded-xl p-2.5">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-bold text-zinc-950">
+                                    {item.quantity}× {item.is_custom_item && item.custom_item_name ? item.custom_item_name : item.item_name}
+                                  </span>
+                                  {item.weight_kg ? (
+                                    <span className="font-mono text-[11px] text-zinc-600">{item.weight_kg} kg</span>
+                                  ) : null}
+                                </div>
+                                {item.courier_notes && (
+                                  <p className="text-[11px] text-amber-800 font-semibold mt-0.5">
+                                    Note : {item.courier_notes}
+                                  </p>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                          <OrderPhotosViewer orderId={ord.id} items={ord.items} />
+                        </div>
+                      )}
 
                       {/* Embedded Live Navigation Map & Turn-by-Turn Google Maps Links */}
                       <DeliveryLiveMap
@@ -1093,6 +1334,11 @@ export const CourierPortal: React.FC = () => {
                           </div>
                           <p className="text-zinc-950 font-bold mt-1.5">{ord.pickup_contact_name}</p>
                           <p className="text-zinc-600 mt-0.5">{ord.pickup_address}</p>
+                          {ord.pickup_instructions && (
+                            <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-2.5 py-1.5 mt-1.5 font-semibold">
+                              Instructions récupération : {ord.pickup_instructions}
+                            </p>
+                          )}
                         </div>
 
                         <div className="p-3.5 bg-zinc-50 rounded-2xl border border-zinc-200">
@@ -1118,6 +1364,11 @@ export const CourierPortal: React.FC = () => {
                               : ord.delivery_contact_name}
                           </p>
                           <p className="text-zinc-600 mt-0.5">{ord.delivery_address}</p>
+                          {ord.delivery_instructions && (
+                            <p className="text-[11px] text-sky-800 bg-sky-50 border border-sky-200 rounded-xl px-2.5 py-1.5 mt-1.5 font-semibold">
+                              Instructions livraison : {ord.delivery_instructions}
+                            </p>
+                          )}
                         </div>
                       </div>
 
@@ -1145,28 +1396,37 @@ export const CourierPortal: React.FC = () => {
                         </div>
 
                         {ord.status === 'livreur_affecte' && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              updateOrderStatus(
-                                ord.id,
-                                'recuperation_effectuee',
-                                ordInfo.isTaxi
-                                  ? `Passager pris en charge par ${activeCourier.full_name}`
-                                  : `Colis récupéré par ${activeCourier.full_name}`
-                              )
-                            }
-                            className="w-full min-h-[52px] py-3 px-4 bg-zinc-950 hover:bg-zinc-800 text-white font-extrabold rounded-2xl text-xs sm:text-sm transition flex items-center justify-center gap-2 active:scale-[0.98]"
-                          >
-                            {ordInfo.isTaxi ? (
-                              <Users className="w-4 h-4 text-[#FF4D00]" />
-                            ) : (
-                              <PackageCheck className="w-4 h-4 text-[#FF4D00]" />
-                            )}
-                            {ordInfo.isTaxi
-                              ? 'Étape 1 : Passager pris en charge (à bord)'
-                              : 'Étape 1 : Confirmer la Récupération du Colis'}
-                          </button>
+                          <div className="space-y-2">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateOrderStatus(
+                                  ord.id,
+                                  'recuperation_effectuee',
+                                  ordInfo.isTaxi
+                                    ? `Passager pris en charge par ${activeCourier.full_name}`
+                                    : `Colis récupéré par ${activeCourier.full_name}`
+                                )
+                              }
+                              className="w-full min-h-[52px] py-3 px-4 bg-zinc-950 hover:bg-zinc-800 text-white font-extrabold rounded-2xl text-xs sm:text-sm transition flex items-center justify-center gap-2 active:scale-[0.98]"
+                            >
+                              {ordInfo.isTaxi ? (
+                                <Users className="w-4 h-4 text-[#FF4D00]" />
+                              ) : (
+                                <PackageCheck className="w-4 h-4 text-[#FF4D00]" />
+                              )}
+                              {ordInfo.isTaxi
+                                ? 'Étape 1 : Passager pris en charge (à bord)'
+                                : 'Étape 1 : Confirmer la Récupération du Colis'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenRefusalModal(ord)}
+                              className="w-full min-h-[42px] py-2 px-4 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 font-bold rounded-xl text-xs transition flex items-center justify-center gap-1.5"
+                            >
+                              <Ban className="w-3.5 h-3.5" /> Libérer / Refuser cette mission
+                            </button>
+                          </div>
                         )}
 
                         {ord.status === 'recuperation_effectuee' && (
@@ -1208,6 +1468,161 @@ export const CourierPortal: React.FC = () => {
                 })}
               </div>
             )}
+          </motion.div>
+        )}
+
+        {/* TAB 2B: MES DISPONIBILITÉS PROGRAMMÉES (UTC+0 MALI) */}
+        {activeTab === 'availability' && (
+          <motion.div
+            key="courier-availability"
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -6 }}
+            transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+            className="grid grid-cols-1 lg:grid-cols-2 gap-5"
+          >
+            <form
+              onSubmit={handleSaveAvailability}
+              className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl p-5 sm:p-6 space-y-4 shadow-xl"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-extrabold text-zinc-950 flex items-center gap-2">
+                    <CalendarClock className="w-5 h-5 text-[#FF4D00]" />
+                    Déclarer mes disponibilités
+                  </h2>
+                  <p className="text-xs text-zinc-500 mt-0.5">
+                    Les créneaux programmés clients utilisent uniquement vos plages actives.
+                  </p>
+                </div>
+                <span className="px-2.5 py-1 rounded-xl bg-zinc-950 text-white font-mono text-[11px] font-bold">
+                  Mali UTC+0 · {maliNow.timeHHMM}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                <div>
+                  <label htmlFor="courier-avail-date" className="font-bold text-zinc-700 block mb-1">
+                    Date (Mali UTC+0)
+                  </label>
+                  <input
+                    id="courier-avail-date"
+                    type="date"
+                    min={maliNow.dateIso}
+                    required
+                    value={availDate}
+                    onChange={(e) => setAvailDate(e.target.value)}
+                    className="w-full min-h-[42px] px-3 py-2 bg-zinc-50 border border-zinc-300 rounded-xl font-mono text-zinc-950"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="courier-avail-start" className="font-bold text-zinc-700 block mb-1">
+                    Début (UTC+0)
+                  </label>
+                  <input
+                    id="courier-avail-start"
+                    type="time"
+                    required
+                    value={availStart}
+                    onChange={(e) => setAvailStart(e.target.value)}
+                    className="w-full min-h-[42px] px-3 py-2 bg-zinc-50 border border-zinc-300 rounded-xl font-mono text-zinc-950"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="courier-avail-end" className="font-bold text-zinc-700 block mb-1">
+                    Fin (UTC+0)
+                  </label>
+                  <input
+                    id="courier-avail-end"
+                    type="time"
+                    required
+                    value={availEnd}
+                    onChange={(e) => setAvailEnd(e.target.value)}
+                    className="w-full min-h-[42px] px-3 py-2 bg-zinc-50 border border-zinc-300 rounded-xl font-mono text-zinc-950"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center gap-3 p-3 bg-zinc-50 border border-zinc-200 rounded-2xl text-xs">
+                <input
+                  id="courier-avail-active"
+                  type="checkbox"
+                  checked={availIsAvailable}
+                  onChange={(e) => setAvailIsAvailable(e.target.checked)}
+                  className="w-4 h-4 accent-[#FF4D00]"
+                />
+                <label htmlFor="courier-avail-active" className="font-bold text-zinc-800">
+                  Je confirme être réellement disponible sur cette plage horaire
+                </label>
+              </div>
+
+              <div>
+                <label htmlFor="courier-avail-notes" className="text-xs font-bold text-zinc-700 block mb-1">
+                  Note (zone préférée, capacité moto/voiture, facultatif)
+                </label>
+                <input
+                  id="courier-avail-notes"
+                  type="text"
+                  placeholder="Ex: Disponible rive gauche ACI 2000 / Badalabougou"
+                  value={availNotes}
+                  onChange={(e) => setAvailNotes(e.target.value)}
+                  className="w-full min-h-[42px] px-3 py-2 bg-zinc-50 border border-zinc-300 rounded-xl text-xs text-zinc-950"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={availSaving}
+                className="w-full min-h-[48px] px-5 py-2.5 bg-[#FF4D00] hover:bg-orange-500 disabled:opacity-50 text-white rounded-2xl text-xs font-extrabold transition shadow-md"
+              >
+                {availSaving ? 'Enregistrement...' : 'Enregistrer ma disponibilité'}
+              </button>
+            </form>
+
+            <div className="bg-zinc-950 text-white border border-zinc-800 rounded-3xl p-5 sm:p-6 space-y-4 shadow-xl">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-extrabold">
+                  Mes plages déclarées ({myAvailabilityWindows.length})
+                </h3>
+                <span className="text-[11px] font-mono text-zinc-400">Fuseau Africa/Bamako (UTC+0)</span>
+              </div>
+
+              {myAvailabilityWindows.length === 0 ? (
+                <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-6 text-center text-xs text-zinc-400 space-y-2">
+                  <CalendarClock className="w-8 h-8 text-[#FF4D00] mx-auto" />
+                  <p>
+                    Aucune plage horaire déclarée. Ajoutez vos disponibilités pour apparaître sur les créneaux programmés.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {myAvailabilityWindows.map((w) => (
+                    <div
+                      key={w.id}
+                      className="p-3.5 rounded-2xl bg-zinc-900 border border-zinc-800 flex items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-mono font-bold text-white">
+                          {w.slot_date} · {w.start_time} – {w.end_time} UTC+0
+                        </div>
+                        {w.notes && <p className="text-[11px] text-zinc-400 truncate mt-0.5">{w.notes}</p>}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleWindowAvailability(w)}
+                        className={`min-h-[38px] px-3 py-1.5 rounded-xl text-[11px] font-extrabold border shrink-0 transition ${
+                          w.is_available
+                            ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25'
+                            : 'bg-zinc-800 border-zinc-700 text-zinc-300 hover:text-white'
+                        }`}
+                      >
+                        {w.is_available ? 'Disponible' : 'Indisponible'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </motion.div>
         )}
 
@@ -1458,6 +1873,67 @@ export const CourierPortal: React.FC = () => {
                 </div>
               </form>
             </div>
+          </div>
+        </div>
+      )}
+      {/* MODAL REFUS DE MISSION */}
+      {refusalTargetOrder && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="refusal-modal-title"
+          className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/80 backdrop-blur-xs"
+        >
+          <div className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl max-w-md w-full overflow-hidden shadow-2xl">
+            <div className="bg-zinc-950 text-white px-6 py-4 flex items-center justify-between">
+              <div id="refusal-modal-title" className="flex items-center gap-2 font-extrabold text-sm">
+                <Ban className="w-5 h-5 text-rose-400" />
+                <span>Refuser la mission {refusalTargetOrder.tracking_number}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRefusalTargetOrder(null)}
+                aria-label="Fermer la fenêtre de refus"
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-zinc-400 hover:text-white hover:bg-zinc-800 transition"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitRefusal} className="p-6 space-y-4 text-xs">
+              <p className="text-zinc-600 leading-relaxed">
+                Cette mission sera retirée de votre liste et réattribuable à un autre livreur disponible.
+              </p>
+              <div>
+                <label htmlFor="courier-refusal-reason" className="font-bold text-zinc-800 block mb-1.5">
+                  Motif du refus (facultatif)
+                </label>
+                <input
+                  id="courier-refusal-reason"
+                  type="text"
+                  placeholder="Ex: Zone trop éloignée, colis trop volumineux, créneau indisponible..."
+                  value={refusalReason}
+                  onChange={(e) => setRefusalReason(e.target.value)}
+                  className="w-full min-h-[42px] px-3 py-2 bg-zinc-50 border border-zinc-300 rounded-xl text-zinc-950"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setRefusalTargetOrder(null)}
+                  className="min-h-[42px] px-4 py-2 font-bold text-zinc-600 hover:text-zinc-950 rounded-xl hover:bg-zinc-100"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="submit"
+                  disabled={refusalSubmitting}
+                  className="min-h-[44px] px-5 py-2 bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-extrabold rounded-xl"
+                >
+                  {refusalSubmitting ? 'Enregistrement...' : 'Confirmer le refus'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

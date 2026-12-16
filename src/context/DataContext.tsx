@@ -16,6 +16,14 @@ import {
   AuditLogEntry,
   UserProfile,
   CourierLiveLocation,
+  ItemCategory,
+  ProhibitedItem,
+  DeliverySlot,
+  CourierAvailabilityWindow,
+  OrderMissionRefusal,
+  OrderItemInput,
+  OrderDeliveryMode,
+  PriceBreakdown,
 } from '../types';
 import { calculateFinancialSummary } from '../lib/accounting';
 import {
@@ -26,6 +34,9 @@ import {
 import { estimateBamakoDistanceAndDuration } from '../lib/zones';
 import { getSupabase, isServiceRoleKey, generateUuid } from '../lib/supabase';
 import { apiFetch } from '../lib/apiClient';
+import { DEFAULT_ITEM_CATEGORIES, DEFAULT_PROHIBITED_ITEMS } from '../lib/dispatchCatalog';
+import { isPricingRuleConfigured } from '../lib/pricingEngine';
+import { getMaliNowParts } from '../lib/scheduling';
 import type { TelemetryPoint } from '../lib/nativeGps';
 import type { AdminDashboardKPIs } from '../lib/adminStats';
 import { useAuth } from './AuthContext';
@@ -34,9 +45,18 @@ export const DEFAULT_PRICING: DeliveryPricingRule = {
   id: 'price-default-bko',
   name: 'Grille Standard Bamako Logistics',
   base_fee_fcfa: 1500,
+  price_per_km_fcfa: 0,
   river_crossing_fee_fcfa: 500,
   extra_weight_per_kg_fcfa: 250,
+  free_weight_kg: 2,
   peripherie_extra_fcfa: 1000,
+  volume_surcharge_fcfa: 0,
+  volume_threshold_cm3: 50000,
+  immediate_fee_fcfa: 0,
+  scheduled_fee_fcfa: 0,
+  extra_service_fee_fcfa: 0,
+  min_order_fee_fcfa: 0,
+  pricing_configured_by_admin: false,
   is_active: true,
 };
 
@@ -52,6 +72,14 @@ interface DataContextType {
   auditLogs: AuditLogEntry[];
   liveLocationsByCourierId: Record<string, CourierLiveLocation>;
   pricingRule: DeliveryPricingRule;
+  pricingConfigured: boolean;
+  itemCategories: ItemCategory[];
+  prohibitedItems: ProhibitedItem[];
+  deliverySlots: DeliverySlot[];
+  courierAvailabilityWindows: CourierAvailabilityWindow[];
+  orderRefusals: OrderMissionRefusal[];
+  immediateAvailableCouriersCount: number;
+  migration15Ready: boolean;
   financialSummary: AccountingSummary;
   exactCounts: Partial<AdminDashboardKPIs> | null;
   platformCapacity: { maxClients: number; maxCouriers: number };
@@ -122,7 +150,7 @@ interface DataContextType {
   ) => Promise<boolean>;
   sendCourierLocationBatch: (points: TelemetryPoint[]) => Promise<boolean>;
 
-  // Order actions
+  // Order & Custom Dispatch actions
   createOrder: (orderData: {
     client_id?: string;
     user_id?: string;
@@ -133,6 +161,7 @@ interface DataContextType {
     pickup_address: string;
     pickup_contact_name: string;
     pickup_contact_phone: string;
+    pickup_instructions?: string;
     pickup_lat?: number;
     pickup_lng?: number;
     delivery_commune: string;
@@ -140,6 +169,7 @@ interface DataContextType {
     delivery_address: string;
     delivery_contact_name: string;
     delivery_contact_phone: string;
+    delivery_instructions?: string;
     delivery_lat?: number;
     delivery_lng?: number;
     estimated_distance_km?: number;
@@ -155,7 +185,83 @@ interface DataContextType {
     payment_method: PaymentMethod;
     payment_provider?: 'cash' | 'direct';
     courier_id?: string;
+    items?: OrderItemInput[];
+    delivery_mode?: OrderDeliveryMode;
+    scheduled_date?: string;
+    scheduled_slot_id?: string | null;
+    idempotency_key?: string;
   }) => Promise<Order>;
+
+  uploadOrderItemPhoto: (dataUrl: string) => Promise<{
+    success: boolean;
+    path?: string;
+    signedUrl?: string;
+    error?: string;
+  }>;
+  getOrderPhotoUrls: (orderId: string, paths: string[]) => Promise<Record<string, string>>;
+  fetchOrderQuote: (payload: {
+    pickup_commune: string;
+    delivery_commune: string;
+    pickup_lat?: number;
+    pickup_lng?: number;
+    delivery_lat?: number;
+    delivery_lng?: number;
+    distance_km?: number;
+    parcel_weight_kg?: number;
+    delivery_mode?: OrderDeliveryMode;
+    items?: OrderItemInput[];
+  }) => Promise<{
+    success: boolean;
+    configured: boolean;
+    breakdown?: PriceBreakdown;
+    immediateAvailableCouriersCount?: number;
+    error?: string;
+  }>;
+  fetchSchedulingAvailability: (date?: string) => Promise<{
+    success: boolean;
+    timezone: string;
+    maliTodayDate: string;
+    maliNowTime: string;
+    immediateAvailableCouriersCount: number;
+    slots: DeliverySlot[];
+    error?: string;
+  }>;
+  saveCourierAvailability: (payload: {
+    slot_date: string;
+    start_time: string;
+    end_time: string;
+    is_available: boolean;
+    notes?: string;
+    courierId?: string;
+  }) => Promise<{ success: boolean; window?: CourierAvailabilityWindow; error?: string }>;
+  saveAdminSlot: (payload: {
+    id?: string;
+    slot_date: string;
+    start_time: string;
+    end_time: string;
+    label?: string;
+    max_capacity: number;
+    is_active?: boolean;
+  }) => Promise<{ success: boolean; slot?: DeliverySlot; error?: string }>;
+  deleteAdminSlot: (id: string) => Promise<{ success: boolean; error?: string }>;
+  saveItemCategory: (payload: Partial<ItemCategory> & { label: string }) => Promise<{
+    success: boolean;
+    category?: ItemCategory;
+    error?: string;
+  }>;
+  saveProhibitedItem: (payload: Partial<ProhibitedItem> & { title: string }) => Promise<{
+    success: boolean;
+    rule?: ProhibitedItem;
+    error?: string;
+  }>;
+  deleteProhibitedItem: (id: string) => Promise<{ success: boolean; error?: string }>;
+  refuseMission: (orderId: string, reason?: string) => Promise<{ success: boolean; message: string }>;
+  reviewOrderCompliance: (
+    orderId: string,
+    action: 'approve' | 'flag' | 'reject',
+    reason?: string
+  ) => Promise<{ success: boolean; error?: string }>;
+  cancelOrder: (orderId: string, reason?: string) => Promise<{ success: boolean; error?: string }>;
 
   updateOrderStatus: (orderId: string, newStatus: OrderStatus, note?: string) => Promise<boolean>;
   assignCourier: (orderId: string, courierId: string) => Promise<void>;
@@ -169,7 +275,7 @@ interface DataContextType {
   validatePaymentStatus: (paymentId: string, status: 'paye' | 'echoue' | 'rembourse', transactionRef?: string, notes?: string) => Promise<void>;
 
   // Pricing & expenses
-  updatePricingRule: (patch: Partial<DeliveryPricingRule>) => void;
+  updatePricingRule: (patch: Partial<DeliveryPricingRule>) => Promise<{ success: boolean; error?: string }>;
   addExpense: (expense: Omit<ExpenseRecord, 'id' | 'created_at'>) => Promise<void>;
 
   // Notifications & Audit
@@ -241,6 +347,14 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     Record<string, CourierLiveLocation>
   >({});
   const [pricingRule, setPricingRule] = useState<DeliveryPricingRule>(DEFAULT_PRICING);
+  const [pricingConfigured, setPricingConfigured] = useState<boolean>(false);
+  const [itemCategories, setItemCategories] = useState<ItemCategory[]>(DEFAULT_ITEM_CATEGORIES);
+  const [prohibitedItems, setProhibitedItems] = useState<ProhibitedItem[]>(DEFAULT_PROHIBITED_ITEMS);
+  const [deliverySlots, setDeliverySlots] = useState<DeliverySlot[]>([]);
+  const [courierAvailabilityWindows, setCourierAvailabilityWindows] = useState<CourierAvailabilityWindow[]>([]);
+  const [orderRefusals, setOrderRefusals] = useState<OrderMissionRefusal[]>([]);
+  const [immediateAvailableCouriersCount, setImmediateAvailableCouriersCount] = useState<number>(0);
+  const [migration15Ready, setMigration15Ready] = useState<boolean>(true);
   const [exactCounts, setExactCounts] = useState<Partial<AdminDashboardKPIs> | null>(null);
   const [platformCapacity, setPlatformCapacity] = useState<{ maxClients: number; maxCouriers: number }>({
     maxClients: 100000,
@@ -264,6 +378,11 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setNotifications([]);
       setAuditLogs([]);
       setLiveLocationsByCourierId({});
+      setDeliverySlots([]);
+      setCourierAvailabilityWindows([]);
+      setOrderRefusals([]);
+      setImmediateAvailableCouriersCount(0);
+      setPricingConfigured(false);
       setExactCounts(null);
       setIsSupabaseLive(false);
       setSupabaseError(null);
@@ -412,6 +531,34 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
         if (data.pricingRule) {
           setPricingRule((prev) => ({ ...prev, ...data.pricingRule }));
+          setPricingConfigured(
+            typeof data.pricingConfigured === 'boolean'
+              ? data.pricingConfigured
+              : isPricingRuleConfigured(data.pricingRule)
+          );
+        } else {
+          setPricingConfigured(false);
+        }
+        if (Array.isArray(data.itemCategories) && data.itemCategories.length > 0) {
+          setItemCategories(data.itemCategories as ItemCategory[]);
+        }
+        if (Array.isArray(data.prohibitedItems)) {
+          setProhibitedItems(data.prohibitedItems as ProhibitedItem[]);
+        }
+        if (Array.isArray(data.deliverySlots)) {
+          setDeliverySlots(data.deliverySlots as DeliverySlot[]);
+        }
+        if (Array.isArray(data.courierAvailabilityWindows)) {
+          setCourierAvailabilityWindows(data.courierAvailabilityWindows as CourierAvailabilityWindow[]);
+        }
+        if (Array.isArray(data.orderRefusals)) {
+          setOrderRefusals(data.orderRefusals as OrderMissionRefusal[]);
+        }
+        if (typeof data.immediateAvailableCouriersCount === 'number') {
+          setImmediateAvailableCouriersCount(data.immediateAvailableCouriersCount);
+        }
+        if (typeof data.migration15Ready === 'boolean') {
+          setMigration15Ready(data.migration15Ready);
         }
         if (data.exactCounts && typeof data.exactCounts === 'object') {
           setExactCounts(data.exactCounts as Partial<AdminDashboardKPIs>);
@@ -425,6 +572,29 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setIsSupabaseLive(true);
         setSupabaseError(null);
       } else {
+        if (data?.pricingRule) {
+          setPricingRule((prev) => ({ ...prev, ...data.pricingRule }));
+        }
+        setPricingConfigured(Boolean(data?.pricingConfigured));
+        if (Array.isArray(data?.itemCategories) && data.itemCategories.length > 0) {
+          setItemCategories(data.itemCategories as ItemCategory[]);
+        }
+        if (Array.isArray(data?.prohibitedItems)) {
+          setProhibitedItems(data.prohibitedItems as ProhibitedItem[]);
+        }
+        if (Array.isArray(data?.deliverySlots)) {
+          setDeliverySlots(data.deliverySlots as DeliverySlot[]);
+        }
+        if (Array.isArray(data?.courierAvailabilityWindows)) {
+          setCourierAvailabilityWindows(data.courierAvailabilityWindows as CourierAvailabilityWindow[]);
+        }
+        if (Array.isArray(data?.notifications)) {
+          setNotifications((data.notifications as any[]).map(mapNotificationRow));
+        }
+        if (typeof data?.immediateAvailableCouriersCount === 'number') {
+          setImmediateAvailableCouriersCount(data.immediateAvailableCouriersCount);
+        }
+        setMigration15Ready(true);
         setIsSupabaseLive(false);
         setSupabaseError(null);
         setRealtimeStatus('local');
@@ -564,6 +734,21 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
           refreshFromSupabase();
         })
         .on('postgres_changes', { event: '*', schema: 'public', table: 'order_status_history' }, () => {
+          refreshFromSupabase();
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'order_items' }, () => {
+          refreshFromSupabase();
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'delivery_slots' }, () => {
+          refreshFromSupabase();
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'delivery_pricing' }, () => {
+          refreshFromSupabase();
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'item_categories' }, () => {
+          refreshFromSupabase();
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'prohibited_items' }, () => {
           refreshFromSupabase();
         })
         .subscribe((status) => {
@@ -957,7 +1142,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     [currentUser, getAuthToken]
   );
 
-  // Order creation (authoritative server calculation + persistence)
+  // Order creation (authoritative server calculation + persistence + custom items + slot lock)
   const createOrder = async (orderData: {
     client_id?: string;
     user_id?: string;
@@ -968,6 +1153,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     pickup_address: string;
     pickup_contact_name: string;
     pickup_contact_phone: string;
+    pickup_instructions?: string;
     pickup_lat?: number;
     pickup_lng?: number;
     delivery_commune: string;
@@ -975,6 +1161,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     delivery_address: string;
     delivery_contact_name: string;
     delivery_contact_phone: string;
+    delivery_instructions?: string;
     delivery_lat?: number;
     delivery_lng?: number;
     estimated_distance_km?: number;
@@ -990,6 +1177,11 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     payment_method: PaymentMethod;
     payment_provider?: 'cash' | 'direct';
     courier_id?: string;
+    items?: OrderItemInput[];
+    delivery_mode?: OrderDeliveryMode;
+    scheduled_date?: string;
+    scheduled_slot_id?: string | null;
+    idempotency_key?: string;
   }): Promise<Order> => {
     const token = await getAuthToken();
     if (!token || !currentUser) {
@@ -1013,7 +1205,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }),
     });
 
-    const apiData = await apiRes.json();
+    const apiData = await apiRes.json().catch(() => ({}));
     if (!apiRes.ok || !apiData.success || !apiData.order) {
       throw new Error(apiData.error || 'Échec de création de la commande.');
     }
@@ -1031,33 +1223,419 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       status_history: Array.isArray(apiData.order.status_history) ? apiData.order.status_history : [],
     };
 
-    setOrders((prev) => [newOrder, ...prev]);
+    setOrders((prev) =>
+      prev.some((o) => o.id === newOrder.id)
+        ? prev.map((o) => (o.id === newOrder.id ? newOrder : o))
+        : [newOrder, ...prev]
+    );
 
-    const newPayment: PaymentRecord = {
-      id: generateUuid(),
-      order_id: newOrder.id,
-      order_tracking: newOrder.tracking_number,
-      client_name: newOrder.client_name,
-      amount_fcfa: newOrder.delivery_fee_fcfa,
-      method: newOrder.payment_method,
-      provider: newOrder.payment_provider || (newOrder.payment_method === 'especes' ? 'cash' : 'direct'),
-      status: 'en_attente',
-      webhook_verified: false,
-      created_at: now,
-      notes: `${serviceInfo.isTaxi ? 'Facturation Taxi' : 'Facturation livraison'} ${newOrder.tracking_number} (${newOrder.delivery_fee_fcfa} FCFA)`,
-    };
-    setPayments((prev) => [newPayment, ...prev]);
+    if (!apiData.deduplicated) {
+      const newPayment: PaymentRecord = {
+        id: generateUuid(),
+        order_id: newOrder.id,
+        order_tracking: newOrder.tracking_number,
+        client_name: newOrder.client_name,
+        amount_fcfa: newOrder.delivery_fee_fcfa,
+        method: newOrder.payment_method,
+        provider: newOrder.payment_provider || (newOrder.payment_method === 'especes' ? 'cash' : 'direct'),
+        status: 'en_attente',
+        webhook_verified: false,
+        created_at: now,
+        notes: `${serviceInfo.isTaxi ? 'Facturation Taxi' : 'Facturation livraison'} ${newOrder.tracking_number} (${newOrder.delivery_fee_fcfa} FCFA)`,
+      };
+      setPayments((prev) => [newPayment, ...prev]);
 
-    addNotification({
-      type: 'nouvelle_commande',
-      title: `${serviceInfo.isTaxi ? 'Nouvelle course Taxi' : 'Nouvelle commande'} ${newOrder.tracking_number}`,
-      message: `${newOrder.pickup_quartier} → ${newOrder.delivery_quartier} (${newOrder.delivery_fee_fcfa} FCFA, ~${dist.distanceKm} km)`,
-      order_id: newOrder.id,
-      user_id: newOrder.user_id,
-    });
+      addNotification({
+        type: 'nouvelle_commande',
+        title: `${serviceInfo.isTaxi ? 'Nouvelle course Taxi' : 'Nouvelle commande'} ${newOrder.tracking_number}`,
+        message: `${newOrder.pickup_quartier} → ${newOrder.delivery_quartier} (${newOrder.delivery_fee_fcfa} FCFA, ~${dist.distanceKm} km)`,
+        order_id: newOrder.id,
+        user_id: newOrder.user_id,
+      });
+    }
 
     broadcastRealtimeEvent('order_created', { orderId: newOrder.id });
+    if (newOrder.delivery_mode === 'scheduled') {
+      void refreshFromSupabase();
+    }
     return newOrder;
+  };
+
+  const uploadOrderItemPhoto = async (dataUrl: string) => {
+    const token = await getAuthToken();
+    if (!token) return { success: false, error: 'Authentification requise.' };
+    try {
+      const res = await apiFetch('/api/orders/upload-photo', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ dataUrl }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        return { success: false, error: data.error || 'Échec du téléversement photo.' };
+      }
+      return { success: true, path: data.path as string, signedUrl: data.signedUrl as string | undefined };
+    } catch {
+      return { success: false, error: 'Erreur réseau lors de l’envoi de la photo.' };
+    }
+  };
+
+  const getOrderPhotoUrls = useCallback(
+    async (orderId: string, paths: string[]): Promise<Record<string, string>> => {
+      if (!orderId || paths.length === 0) return {};
+      const token = await getAuthToken();
+      if (!token) return {};
+      try {
+        const res = await apiFetch('/api/orders/photo-urls', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ orderId, paths }),
+        });
+        const data = await res.json().catch(() => ({}));
+        return res.ok && data?.urls && typeof data.urls === 'object' ? (data.urls as Record<string, string>) : {};
+      } catch {
+        return {};
+      }
+    },
+    [getAuthToken]
+  );
+
+  const fetchOrderQuote = useCallback(
+    async (payload: {
+      pickup_commune: string;
+      delivery_commune: string;
+      pickup_lat?: number;
+      pickup_lng?: number;
+      delivery_lat?: number;
+      delivery_lng?: number;
+      distance_km?: number;
+      parcel_weight_kg?: number;
+      delivery_mode?: OrderDeliveryMode;
+      items?: OrderItemInput[];
+    }) => {
+      const token = await getAuthToken();
+      if (!token) return { success: false, configured: pricingConfigured, error: 'Session expirée.' };
+      try {
+        const res = await apiFetch('/api/orders/quote', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.success) {
+          return { success: false, configured: false, error: data.error || 'Devis indisponible.' };
+        }
+        if (typeof data.immediateAvailableCouriersCount === 'number') {
+          setImmediateAvailableCouriersCount(data.immediateAvailableCouriersCount);
+        }
+        setPricingConfigured(Boolean(data.configured));
+        return {
+          success: true,
+          configured: Boolean(data.configured),
+          breakdown: data.breakdown as PriceBreakdown,
+          immediateAvailableCouriersCount: data.immediateAvailableCouriersCount as number | undefined,
+        };
+      } catch {
+        return { success: false, configured: pricingConfigured, error: 'Erreur réseau lors du calcul tarifaire.' };
+      }
+    },
+    [getAuthToken, pricingConfigured]
+  );
+
+  const fetchSchedulingAvailability = useCallback(
+    async (date?: string) => {
+      const mali = getMaliNowParts();
+      const token = await getAuthToken();
+      if (!token) {
+        return {
+          success: false,
+          timezone: 'Africa/Bamako',
+          maliTodayDate: mali.dateIso,
+          maliNowTime: mali.timeHHMM,
+          immediateAvailableCouriersCount,
+          slots: [],
+          error: 'Session expirée.',
+        };
+      }
+      try {
+        const q = date ? `?date=${encodeURIComponent(date)}` : '';
+        const res = await apiFetch(`/api/scheduling/availability${q}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.success) {
+          return {
+            success: false,
+            timezone: 'Africa/Bamako',
+            maliTodayDate: mali.dateIso,
+            maliNowTime: mali.timeHHMM,
+            immediateAvailableCouriersCount,
+            slots: [],
+            error: data.error || 'Disponibilités indisponibles.',
+          };
+        }
+        const slots = Array.isArray(data.slots) ? (data.slots as DeliverySlot[]) : [];
+        if (!date) setDeliverySlots(slots);
+        if (typeof data.immediateAvailableCouriersCount === 'number') {
+          setImmediateAvailableCouriersCount(data.immediateAvailableCouriersCount);
+        }
+        return {
+          success: true,
+          timezone: data.timezone || 'Africa/Bamako',
+          maliTodayDate: data.maliTodayDate || mali.dateIso,
+          maliNowTime: data.maliNowTime || mali.timeHHMM,
+          immediateAvailableCouriersCount: Number(data.immediateAvailableCouriersCount ?? 0),
+          slots,
+        };
+      } catch {
+        return {
+          success: false,
+          timezone: 'Africa/Bamako',
+          maliTodayDate: mali.dateIso,
+          maliNowTime: mali.timeHHMM,
+          immediateAvailableCouriersCount,
+          slots: [],
+          error: 'Erreur réseau lors du chargement des créneaux.',
+        };
+      }
+    },
+    [getAuthToken, immediateAvailableCouriersCount]
+  );
+
+  const saveCourierAvailability = async (payload: {
+    slot_date: string;
+    start_time: string;
+    end_time: string;
+    is_available: boolean;
+    notes?: string;
+    courierId?: string;
+  }) => {
+    const token = await getAuthToken();
+    if (!token) return { success: false, error: 'Session expirée.' };
+    try {
+      const res = await apiFetch('/api/courier/availability', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        return { success: false, error: data.error || 'Enregistrement impossible.' };
+      }
+      await refreshFromSupabase();
+      broadcastRealtimeEvent('courier_availability_updated', payload);
+      return { success: true, window: data.window as CourierAvailabilityWindow };
+    } catch {
+      return { success: false, error: 'Erreur réseau.' };
+    }
+  };
+
+  const saveAdminSlot = async (payload: {
+    id?: string;
+    slot_date: string;
+    start_time: string;
+    end_time: string;
+    label?: string;
+    max_capacity: number;
+    is_active?: boolean;
+  }) => {
+    const token = await getAuthToken();
+    if (!token) return { success: false, error: 'Session expirée.' };
+    try {
+      const res = await apiFetch('/api/admin/slots', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        return { success: false, error: data.error || 'Impossible de créer le créneau.' };
+      }
+      await refreshFromSupabase();
+      broadcastRealtimeEvent('slots_updated', {});
+      return { success: true, slot: data.slot as DeliverySlot };
+    } catch {
+      return { success: false, error: 'Erreur réseau.' };
+    }
+  };
+
+  const deleteAdminSlot = async (id: string) => {
+    const token = await getAuthToken();
+    if (!token) return { success: false, error: 'Session expirée.' };
+    try {
+      const res = await apiFetch(`/api/admin/slots/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        return { success: false, error: data.error || 'Suppression impossible.' };
+      }
+      await refreshFromSupabase();
+      broadcastRealtimeEvent('slots_updated', {});
+      return { success: true };
+    } catch {
+      return { success: false, error: 'Erreur réseau.' };
+    }
+  };
+
+  const saveItemCategory = async (payload: Partial<ItemCategory> & { label: string }) => {
+    const token = await getAuthToken();
+    if (!token) return { success: false, error: 'Session expirée.' };
+    try {
+      const res = await apiFetch('/api/admin/categories', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        return { success: false, error: data.error || 'Impossible de sauvegarder la catégorie.' };
+      }
+      await refreshFromSupabase();
+      broadcastRealtimeEvent('catalog_updated', {});
+      return { success: true, category: data.category as ItemCategory };
+    } catch {
+      return { success: false, error: 'Erreur réseau.' };
+    }
+  };
+
+  const saveProhibitedItem = async (payload: Partial<ProhibitedItem> & { title: string }) => {
+    const token = await getAuthToken();
+    if (!token) return { success: false, error: 'Session expirée.' };
+    try {
+      const res = await apiFetch('/api/admin/prohibited-items', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        return { success: false, error: data.error || 'Impossible de sauvegarder la règle.' };
+      }
+      await refreshFromSupabase();
+      broadcastRealtimeEvent('prohibited_updated', {});
+      return { success: true, rule: data.rule as ProhibitedItem };
+    } catch {
+      return { success: false, error: 'Erreur réseau.' };
+    }
+  };
+
+  const deleteProhibitedItem = async (id: string) => {
+    const token = await getAuthToken();
+    if (!token) return { success: false, error: 'Session expirée.' };
+    try {
+      const res = await apiFetch(`/api/admin/prohibited-items/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        return { success: false, error: data.error || 'Suppression impossible.' };
+      }
+      await refreshFromSupabase();
+      broadcastRealtimeEvent('prohibited_updated', {});
+      return { success: true };
+    } catch {
+      return { success: false, error: 'Erreur réseau.' };
+    }
+  };
+
+  const refuseMission = async (orderId: string, reason?: string): Promise<{ success: boolean; message: string }> => {
+    const token = await getAuthToken();
+    if (!token) return { success: false, message: 'Session expirée.' };
+    try {
+      const res = await apiFetch('/api/orders/refuse-mission', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ orderId, reason }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        return { success: false, message: data.error || 'Impossible de refuser la mission.' };
+      }
+      await refreshFromSupabase();
+      broadcastRealtimeEvent('mission_refused', { orderId });
+      return { success: true, message: 'Mission refusée et signalée à la coordination.' };
+    } catch {
+      return { success: false, message: 'Erreur réseau lors du refus de mission.' };
+    }
+  };
+
+  const reviewOrderCompliance = async (
+    orderId: string,
+    action: 'approve' | 'flag' | 'reject',
+    reason?: string
+  ) => {
+    const token = await getAuthToken();
+    if (!token) return { success: false, error: 'Session expirée.' };
+    try {
+      const res = await apiFetch(`/api/admin/orders/${encodeURIComponent(orderId)}/compliance`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ action, reason }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        return { success: false, error: data.error || 'Action conformité impossible.' };
+      }
+      await refreshFromSupabase();
+      broadcastRealtimeEvent('order_compliance_updated', { orderId, action });
+      return { success: true };
+    } catch {
+      return { success: false, error: 'Erreur réseau.' };
+    }
+  };
+
+  const cancelOrder = async (orderId: string, reason?: string) => {
+    const token = await getAuthToken();
+    if (!token) return { success: false, error: 'Session expirée.' };
+    try {
+      const res = await apiFetch(`/api/orders/${encodeURIComponent(orderId)}/cancel`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ reason }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        return { success: false, error: data.error || 'Annulation impossible.' };
+      }
+      await refreshFromSupabase();
+      broadcastRealtimeEvent('order_cancelled', { orderId });
+      return { success: true };
+    } catch {
+      return { success: false, error: 'Erreur réseau.' };
+    }
   };
 
   const updateOrderStatus = async (orderId: string, newStatus: OrderStatus, note?: string): Promise<boolean> => {
@@ -1332,21 +1910,44 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const updatePricingRule = async (patch: Partial<DeliveryPricingRule>) => {
-    if (!currentUser || currentUser.role !== 'admin') return;
-    const nextRule = { ...pricingRule, ...patch };
+  const updatePricingRule = async (
+    patch: Partial<DeliveryPricingRule>
+  ): Promise<{ success: boolean; error?: string }> => {
+    if (!currentUser || currentUser.role !== 'admin') {
+      return { success: false, error: 'Action réservée à l’administrateur.' };
+    }
+    const nextRule: DeliveryPricingRule = {
+      ...pricingRule,
+      ...patch,
+      pricing_configured_by_admin: true,
+    };
     setPricingRule(nextRule);
 
     const token = await getAuthToken();
-    if (token) {
-      await apiFetch('/api/admin/pricing', {
+    if (!token) {
+      return { success: false, error: 'Session expirée.' };
+    }
+    try {
+      const res = await apiFetch('/api/admin/pricing', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify(nextRule),
-      }).catch(() => {});
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        return { success: false, error: data.error || 'Échec de mise à jour des tarifs.' };
+      }
+      if (data.pricingRule) {
+        setPricingRule((prev) => ({ ...prev, ...data.pricingRule }));
+      }
+      setPricingConfigured(true);
+      broadcastRealtimeEvent('pricing_updated', {});
+      return { success: true };
+    } catch {
+      return { success: false, error: 'Erreur réseau lors de l’enregistrement des tarifs.' };
     }
   };
 
@@ -1467,6 +2068,14 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         auditLogs,
         liveLocationsByCourierId,
         pricingRule,
+        pricingConfigured,
+        itemCategories,
+        prohibitedItems,
+        deliverySlots,
+        courierAvailabilityWindows,
+        orderRefusals,
+        immediateAvailableCouriersCount,
+        migration15Ready,
         financialSummary,
         exactCounts,
         platformCapacity,
@@ -1491,6 +2100,19 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         updateCourierLocation,
         sendCourierLocationBatch,
         createOrder,
+        uploadOrderItemPhoto,
+        getOrderPhotoUrls,
+        fetchOrderQuote,
+        fetchSchedulingAvailability,
+        saveCourierAvailability,
+        saveAdminSlot,
+        deleteAdminSlot,
+        saveItemCategory,
+        saveProhibitedItem,
+        deleteProhibitedItem,
+        refuseMission,
+        reviewOrderCompliance,
+        cancelOrder,
         updateOrderStatus,
         assignCourier,
         acceptMission,

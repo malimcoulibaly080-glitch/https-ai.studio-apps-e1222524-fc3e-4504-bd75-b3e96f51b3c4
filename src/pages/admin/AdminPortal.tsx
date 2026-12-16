@@ -12,6 +12,8 @@ import { DatabaseManagerTab } from '../../components/admin/DatabaseManagerTab';
 import { AdminWalletFinanceSection } from '../../components/admin/AdminWalletFinanceSection';
 import { AdminFleetLiveMap } from '../../components/admin/AdminFleetLiveMap';
 import { SocSecurityCenter } from '../../components/admin/soc/SocSecurityCenter';
+import { CatalogAndScheduleManager } from '../../components/admin/CatalogAndScheduleManager';
+import { OrderPhotosViewer } from '../../components/orders/OrderPhotosViewer';
 import { DEFAULT_COURIER_COMMISSION_PERCENT } from '../../lib/commission';
 import { apiFetch } from '../../lib/apiClient';
 import {
@@ -46,8 +48,20 @@ import {
   ChevronRight,
   Smartphone,
   Download,
+  CalendarClock,
+  Flag,
+  Ban,
+  Save,
 } from 'lucide-react';
-import { AuditLogEntry, ClientProfile, CourierProfile, ExpenseCategory, OrderServiceType } from '../../types';
+import {
+  AuditLogEntry,
+  ClientProfile,
+  CourierProfile,
+  DeliveryPricingRule,
+  ExpenseCategory,
+  Order,
+  OrderServiceType,
+} from '../../types';
 
 type AdminTab =
   | 'dashboard'
@@ -56,6 +70,7 @@ type AdminTab =
   | 'applications'
   | 'couriers'
   | 'orders'
+  | 'catalog_schedule'
   | 'clients'
   | 'payments'
   | 'expenses'
@@ -111,6 +126,8 @@ export const AdminPortal: React.FC = () => {
     auditLogs,
     liveLocationsByCourierId,
     pricingRule,
+    pricingConfigured,
+    orderRefusals,
     financialSummary,
     exactCounts,
     platformCapacity,
@@ -126,12 +143,34 @@ export const AdminPortal: React.FC = () => {
     getCourierDocumentUrl,
     refreshFromSupabase,
     assignCourier,
+    reviewOrderCompliance,
+    cancelOrder,
     updatePricingRule,
     reconcileCashPayment,
     addExpense,
   } = useData();
 
   const [activeTab, setActiveTab] = useState<AdminTab>('dashboard');
+  const [complianceModal, setComplianceModal] = useState<{
+    order: Order;
+    action: 'reject' | 'cancel';
+  } | null>(null);
+  const [complianceReason, setComplianceReason] = useState('');
+  const [complianceBusy, setComplianceBusy] = useState(false);
+  const [orderActionFeedback, setOrderActionFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [pricingDraft, setPricingDraft] = useState<DeliveryPricingRule>(pricingRule);
+  const [pricingSaving, setPricingSaving] = useState(false);
+  const [pricingSaveFeedback, setPricingSaveFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setPricingDraft(pricingRule);
+  }, [pricingRule]);
 
   const [orderFilter, setOrderFilter] = useState<string>('all');
   const [orderServiceFilter, setOrderServiceFilter] = useState<'all' | OrderServiceType>('all');
@@ -475,9 +514,21 @@ export const AdminPortal: React.FC = () => {
 
   const isPrimaryAdmin = currentUser.role === 'admin';
 
+  const flaggedOrdersCount = orders.filter(
+    (o) => o.compliance_status === 'flagged' || o.compliance_status === 'rejected'
+  ).length;
+
   // Filtered lists
   const filteredOrders = orders.filter((o) => {
-    const matchesFilter = orderFilter === 'all' || o.status === orderFilter;
+    let matchesFilter = true;
+    if (orderFilter === 'flagged') {
+      matchesFilter = o.compliance_status === 'flagged' || o.compliance_status === 'rejected';
+    } else if (orderFilter === 'scheduled') {
+      matchesFilter = o.delivery_mode === 'scheduled';
+    } else if (orderFilter !== 'all') {
+      matchesFilter = o.status === orderFilter;
+    }
+
     const matchesService =
       orderServiceFilter === 'all' ||
       parseOrderServiceInfo(o).serviceType === orderServiceFilter;
@@ -770,8 +821,80 @@ export const AdminPortal: React.FC = () => {
     }
   };
 
+  const handleOrderComplianceAction = async (
+    orderId: string,
+    action: 'approve' | 'flag' | 'reject',
+    reason?: string
+  ) => {
+    setComplianceBusy(true);
+    setOrderActionFeedback(null);
+    const res = await reviewOrderCompliance(orderId, action, reason);
+    setComplianceBusy(false);
+    if (res.success) {
+      setOrderActionFeedback({
+        type: 'success',
+        text:
+          action === 'approve'
+            ? 'Commande approuvée par le contrôle de conformité.'
+            : action === 'flag'
+            ? 'Commande marquée en vigilance pour inspection.'
+            : 'Commande refusée pour non-conformité. Client notifié.',
+      });
+      setComplianceModal(null);
+      setComplianceReason('');
+    } else {
+      setOrderActionFeedback({
+        type: 'error',
+        text: res.error || 'Action de conformité impossible.',
+      });
+    }
+  };
+
+  const handleConfirmAdminOrderModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!complianceModal) return;
+    if (complianceModal.action === 'reject') {
+      await handleOrderComplianceAction(
+        complianceModal.order.id,
+        'reject',
+        complianceReason.trim() || 'Marchandise non conforme aux conditions de transport'
+      );
+      return;
+    }
+    setComplianceBusy(true);
+    setOrderActionFeedback(null);
+    const res = await cancelOrder(
+      complianceModal.order.id,
+      complianceReason.trim() || 'Annulation administrative'
+    );
+    setComplianceBusy(false);
+    if (res.success) {
+      setOrderActionFeedback({ type: 'success', text: 'Commande annulée et créneau libéré.' });
+      setComplianceModal(null);
+      setComplianceReason('');
+    } else {
+      setOrderActionFeedback({ type: 'error', text: res.error || 'Annulation impossible.' });
+    }
+  };
+
+  const handleSavePricingRule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPricingSaving(true);
+    setPricingSaveFeedback(null);
+    const res = await updatePricingRule({
+      ...pricingDraft,
+      pricing_configured_by_admin: true,
+    });
+    setPricingSaving(false);
+    setPricingSaveFeedback(
+      res.success
+        ? { type: 'success', text: 'Grille tarifaire réelle enregistrée et activée pour les devis.' }
+        : { type: 'error', text: res.error || 'Impossible d’enregistrer la grille tarifaire.' }
+    );
+  };
+
   const handleDashboardNavigate = (tab: string, filter?: string) => {
-    if (['applications', 'couriers', 'clients', 'fleet_map'].includes(tab) && !canManageOperations) return;
+    if (['applications', 'couriers', 'clients', 'fleet_map', 'catalog_schedule'].includes(tab) && !canManageOperations) return;
     if (['payments', 'expenses'].includes(tab) && !canManageFinance) return;
     if (['database', 'pricing'].includes(tab) && !isPrimaryAdmin) return;
     setActiveTab(tab as AdminTab);
@@ -915,7 +1038,26 @@ export const AdminPortal: React.FC = () => {
           }`}
         >
           <Package className="w-4 h-4" /> Commandes ({(exactCounts?.totalOrders ?? orders.length).toLocaleString('fr-FR')})
+          {flaggedOrdersCount > 0 && (
+            <span className="ml-1 px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-mono">
+              {flaggedOrdersCount}
+            </span>
+          )}
         </button>
+
+        {canManageOperations && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('catalog_schedule')}
+            className={`min-h-[42px] flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition shrink-0 whitespace-nowrap ${
+              activeTab === 'catalog_schedule'
+                ? 'bg-[#FF4D00] text-white shadow-md shadow-orange-950/40'
+                : 'text-zinc-300 hover:text-white hover:bg-zinc-900'
+            }`}
+          >
+            <CalendarClock className="w-4 h-4" /> Catalogue &amp; Créneaux
+          </button>
+        )}
 
         {canManageOperations && (
           <button
@@ -1947,9 +2089,16 @@ export const AdminPortal: React.FC = () => {
             className="space-y-4"
           >
             <div className="bg-zinc-950 border border-zinc-800 rounded-3xl p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-xl">
-              <h2 className="text-base font-extrabold text-white">
-                Toutes les Commandes &amp; Courses Taxi ({filteredOrders.length})
-              </h2>
+              <div>
+                <h2 className="text-base font-extrabold text-white">
+                  Toutes les Commandes &amp; Courses Taxi ({filteredOrders.length})
+                </h2>
+                {flaggedOrdersCount > 0 && (
+                  <p className="text-xs text-amber-400 font-semibold mt-0.5">
+                    {flaggedOrdersCount} commande(s) signalée(s) ou refusée(s) nécessitent votre attention.
+                  </p>
+                )}
+              </div>
               <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
                 <input
                   type="text"
@@ -1973,6 +2122,8 @@ export const AdminPortal: React.FC = () => {
                   className="min-h-[40px] bg-zinc-900 border border-zinc-700 text-white rounded-xl px-3 py-2 text-xs"
                 >
                   <option value="all">Tous les statuts</option>
+                  <option value="flagged">Alertes conformité ({flaggedOrdersCount})</option>
+                  <option value="scheduled">Livraisons programmées</option>
                   <option value="en_attente">En attente</option>
                   <option value="confirmee">Confirmée</option>
                   <option value="livreur_affecte">Livreur affecté</option>
@@ -1984,6 +2135,26 @@ export const AdminPortal: React.FC = () => {
               </div>
             </div>
 
+            {orderActionFeedback && (
+              <div
+                role="status"
+                className={`p-4 rounded-2xl border text-xs flex items-center justify-between gap-3 ${
+                  orderActionFeedback.type === 'success'
+                    ? 'bg-zinc-950 border-emerald-500/50 text-emerald-300'
+                    : 'bg-zinc-950 border-rose-500/50 text-rose-300'
+                }`}
+              >
+                <span>{orderActionFeedback.text}</span>
+                <button
+                  type="button"
+                  onClick={() => setOrderActionFeedback(null)}
+                  className="text-zinc-400 hover:text-white font-bold"
+                >
+                  ×
+                </button>
+              </div>
+            )}
+
             {filteredOrders.length === 0 ? (
               <div className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl p-8 text-center space-y-2 shadow-xl">
                 <Package className="w-10 h-10 text-[#FF4D00] mx-auto" />
@@ -1993,90 +2164,220 @@ export const AdminPortal: React.FC = () => {
               <div className="space-y-3">
                 {filteredOrders.map((ord) => {
                   const ordInfo = parseOrderServiceInfo(ord);
+                  const refusalsForOrder = orderRefusals.filter((r) => r.order_id === ord.id);
                   return (
                   <article
                     key={ord.id}
-                    className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl p-4 sm:p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 shadow-md"
+                    className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl p-4 sm:p-5 space-y-3 shadow-md"
                   >
-                    <div className="space-y-1.5 min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono font-black text-sm text-[#FF4D00]">
-                          {ord.tracking_number}
-                        </span>
-                        {ordInfo.isTaxi ? (
-                          <span className="px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-[#FF4D00]/10 text-[#FF4D00] border border-[#FF4D00]/30">
-                            Taxi · {ordInfo.passengerCount} pass. · {ordInfo.vehicleLabel}
+                    <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
+                      <div className="space-y-1.5 min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono font-black text-sm text-[#FF4D00]">
+                            {ord.tracking_number}
                           </span>
-                        ) : (
-                          <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-zinc-100 text-zinc-700 border border-zinc-200">
-                            Colis
-                          </span>
-                        )}
-                        <span
-                          className={`px-2 py-0.5 rounded-md text-[10px] font-bold border ${
-                            ord.status === 'livree'
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                              : ord.status === 'annulee'
-                              ? 'bg-rose-50 text-rose-700 border-rose-200'
-                              : 'bg-zinc-950 text-white border-zinc-950'
-                          }`}
-                        >
-                          {getOrderStatusLabel(ord.status, ordInfo.serviceType)}
-                        </span>
-                      </div>
-
-                      <p className="text-xs text-zinc-800">
-                        <strong className="text-zinc-950">{ord.client_name}</strong> :{' '}
-                        {ordInfo.cleanDescription ||
-                          (ordInfo.isTaxi
-                            ? `Transport passager (${ordInfo.passengerCount} pers.)`
-                            : ord.parcel_description)}
-                      </p>
-
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-600">
-                        <span>
-                          {ord.pickup_commune} ({ord.pickup_quartier})
-                        </span>
-                        <span>→</span>
-                        <span>
-                          {ord.delivery_commune} ({ord.delivery_quartier})
-                        </span>
-                        <span>·</span>
-                        <span className="font-mono text-zinc-950 font-black tabular-nums">
-                          {formatFCFA(ord.delivery_fee_fcfa)}
-                        </span>
-                        {ord.courier_name && (
-                          <>
-                            <span>·</span>
-                            <span className="text-emerald-700 font-bold">
-                              Livreur : {ord.courier_name}
+                          {ordInfo.isTaxi ? (
+                            <span className="px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-[#FF4D00]/10 text-[#FF4D00] border border-[#FF4D00]/30">
+                              Taxi · {ordInfo.passengerCount} pass. · {ordInfo.vehicleLabel}
                             </span>
-                          </>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-zinc-100 text-zinc-700 border border-zinc-200">
+                              Colis
+                            </span>
+                          )}
+                          {ord.delivery_mode === 'scheduled' && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-sky-50 text-sky-700 border border-sky-200">
+                              <CalendarClock className="w-3 h-3" />
+                              {ord.scheduled_date || ''}{' '}
+                              {ord.scheduled_start_at && ord.scheduled_end_at
+                                ? `${ord.scheduled_start_at.slice(11, 16)}–${ord.scheduled_end_at.slice(11, 16)}`
+                                : ''}{' '}
+                              (UTC+0)
+                            </span>
+                          )}
+                          {ord.compliance_status && ord.compliance_status !== 'approved' && (
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-extrabold border ${
+                                ord.compliance_status === 'rejected'
+                                  ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                  : ord.compliance_status === 'flagged'
+                                  ? 'bg-amber-50 text-amber-800 border-amber-300'
+                                  : 'bg-zinc-100 text-zinc-600 border-zinc-200'
+                              }`}
+                            >
+                              <Flag className="w-3 h-3" />
+                              {ord.compliance_status === 'rejected'
+                                ? 'Refusée (Conformité)'
+                                : ord.compliance_status === 'flagged'
+                                ? 'À inspecter'
+                                : 'En revue'}
+                            </span>
+                          )}
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-bold border ${
+                              ord.status === 'livree'
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : ord.status === 'annulee'
+                                ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                : 'bg-zinc-950 text-white border-zinc-950'
+                            }`}
+                          >
+                            {getOrderStatusLabel(ord.status, ordInfo.serviceType)}
+                          </span>
+                          {refusalsForOrder.length > 0 && (
+                            <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200">
+                              {refusalsForOrder.length} refus livreur(s)
+                            </span>
+                          )}
+                        </div>
+
+                        <p className="text-xs text-zinc-800">
+                          <strong className="text-zinc-950">{ord.client_name}</strong> :{' '}
+                          {ordInfo.cleanDescription ||
+                            (ordInfo.isTaxi
+                              ? `Transport passager (${ordInfo.passengerCount} pers.)`
+                              : ord.parcel_description)}
+                        </p>
+
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-600">
+                          <span>
+                            {ord.pickup_commune} ({ord.pickup_quartier})
+                          </span>
+                          <span>→</span>
+                          <span>
+                            {ord.delivery_commune} ({ord.delivery_quartier})
+                          </span>
+                          <span>·</span>
+                          <span className="font-mono text-zinc-950 font-black tabular-nums">
+                            {formatFCFA(ord.delivery_fee_fcfa)}
+                          </span>
+                          {ord.courier_name && (
+                            <>
+                              <span>·</span>
+                              <span className="text-emerald-700 font-bold">
+                                Livreur : {ord.courier_name}
+                              </span>
+                            </>
+                          )}
+                        </div>
+
+                        {(ord.rejection_reason || ord.cancellation_reason) && (
+                          <p className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-2.5 py-1.5 font-semibold">
+                            Motif : {ord.rejection_reason || ord.cancellation_reason}
+                          </p>
                         )}
                       </div>
+
+                      {canManageOperations && (
+                        <div className="flex flex-col sm:flex-row lg:flex-col items-stretch sm:items-center lg:items-end gap-2 self-stretch lg:self-center shrink-0">
+                          <div className="w-full sm:w-auto sm:text-right">
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 block mb-1">
+                              Affecter livreur
+                            </span>
+                            <select
+                              value={ord.courier_id || ''}
+                              disabled={ord.status === 'livree' || ord.status === 'annulee'}
+                              onChange={(e) => assignCourier(ord.id, e.target.value)}
+                              className="w-full sm:w-56 min-h-[40px] bg-zinc-50 border border-zinc-300 disabled:opacity-50 text-zinc-950 rounded-xl px-2.5 py-1.5 text-xs font-semibold outline-hidden focus:border-[#FF4D00]"
+                            >
+                              <option value="" disabled>
+                                Sélectionner un livreur validé
+                              </option>
+                              {approvedCouriers.map((ac) => (
+                                <option key={ac.id} value={ac.id}>
+                                  {ac.full_name} ({ac.vehicle_type})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          {ord.status !== 'livree' && ord.status !== 'annulee' && (
+                            <div className="flex flex-wrap items-center justify-end gap-1.5">
+                              {ord.compliance_status !== 'approved' && (
+                                <button
+                                  type="button"
+                                  disabled={complianceBusy}
+                                  onClick={() => void handleOrderComplianceAction(ord.id, 'approve')}
+                                  className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-700 text-[11px] font-bold"
+                                >
+                                  <CheckCircle2 className="w-3.5 h-3.5" /> Approuver
+                                </button>
+                              )}
+                              {ord.compliance_status !== 'flagged' && (
+                                <button
+                                  type="button"
+                                  disabled={complianceBusy}
+                                  onClick={() => void handleOrderComplianceAction(ord.id, 'flag')}
+                                  className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 text-[11px] font-bold"
+                                >
+                                  <Flag className="w-3.5 h-3.5" /> Signaler
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={complianceBusy}
+                                onClick={() => {
+                                  setComplianceModal({ order: ord, action: 'reject' });
+                                  setComplianceReason('');
+                                }}
+                                className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-[11px] font-bold"
+                              >
+                                <Ban className="w-3.5 h-3.5" /> Refuser colis
+                              </button>
+                              <button
+                                type="button"
+                                disabled={complianceBusy}
+                                onClick={() => {
+                                  setComplianceModal({ order: ord, action: 'cancel' });
+                                  setComplianceReason('');
+                                }}
+                                className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-100 hover:bg-zinc-200 border border-zinc-300 text-zinc-700 text-[11px] font-bold"
+                              >
+                                <XCircle className="w-3.5 h-3.5" /> Annuler
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
 
-                    {canManageOperations && (
-                      <div className="flex items-center gap-2 self-stretch sm:self-center shrink-0">
-                        <div className="w-full sm:w-auto sm:text-right">
-                          <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 block mb-1">
-                            Affecter livreur
-                          </span>
-                          <select
-                            value={ord.courier_id || ''}
-                            onChange={(e) => assignCourier(ord.id, e.target.value)}
-                            className="w-full sm:w-56 min-h-[40px] bg-zinc-50 border border-zinc-300 text-zinc-950 rounded-xl px-2.5 py-1.5 text-xs font-semibold outline-hidden focus:border-[#FF4D00]"
-                          >
-                            <option value="" disabled>
-                              Sélectionner un livreur validé
-                            </option>
-                            {approvedCouriers.map((ac) => (
-                              <option key={ac.id} value={ac.id}>
-                                {ac.full_name} ({ac.vehicle_type})
-                              </option>
+                    {/* Items, instructions & signed photos inspection */}
+                    {((ord.items && ord.items.length > 0) || ord.pickup_instructions || ord.delivery_instructions) && (
+                      <div className="pt-3 border-t border-zinc-100 space-y-2 text-xs">
+                        {ord.items && ord.items.length > 0 && (
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                            {ord.items.map((item, idx) => (
+                              <div key={item.id || idx} className="p-2.5 bg-zinc-50 border border-zinc-200 rounded-xl">
+                                <div className="flex items-center justify-between gap-2 font-bold text-zinc-950">
+                                  <span>
+                                    {item.quantity}× {item.is_custom_item && item.custom_item_name ? item.custom_item_name : item.item_name}
+                                  </span>
+                                  {item.weight_kg ? (
+                                    <span className="font-mono text-[11px] text-zinc-600">{item.weight_kg} kg</span>
+                                  ) : null}
+                                </div>
+                                {item.description && <p className="text-[11px] text-zinc-600 mt-0.5">{item.description}</p>}
+                              </div>
                             ))}
-                          </select>
-                        </div>
+                          </div>
+                        )}
+                        {(ord.pickup_instructions || ord.delivery_instructions) && (
+                          <div className="flex flex-wrap gap-2 text-[11px]">
+                            {ord.pickup_instructions && (
+                              <span className="px-2.5 py-1 bg-amber-50 border border-amber-200 rounded-lg text-amber-800">
+                                <strong>Ramassage :</strong> {ord.pickup_instructions}
+                              </span>
+                            )}
+                            {ord.delivery_instructions && (
+                              <span className="px-2.5 py-1 bg-sky-50 border border-sky-200 rounded-lg text-sky-800">
+                                <strong>Livraison :</strong> {ord.delivery_instructions}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                        {ord.items && ord.items.length > 0 && (
+                          <OrderPhotosViewer orderId={ord.id} items={ord.items} />
+                        )}
                       </div>
                     )}
                   </article>
@@ -2084,6 +2385,18 @@ export const AdminPortal: React.FC = () => {
                 })}
               </div>
             )}
+          </motion.div>
+        )}
+
+        {/* TAB 4B: CATALOGUE, SÉCURITÉ DES MARCHANDISES & CRÉNEAUX UTC+0 */}
+        {activeTab === 'catalog_schedule' && canManageOperations && (
+          <motion.div
+            key="admin-catalog-schedule"
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+          >
+            <CatalogAndScheduleManager />
           </motion.div>
         )}
 
@@ -2537,67 +2850,231 @@ export const AdminPortal: React.FC = () => {
             transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
             className="grid grid-cols-1 lg:grid-cols-2 gap-6"
           >
-            <div className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl p-6 space-y-5 shadow-xl">
-              <div>
-                <h2 className="text-base font-extrabold text-zinc-950 flex items-center gap-2">
-                  <Settings className="w-5 h-5 text-[#FF4D00]" />
-                  Grille Tarifaire de Livraison à Bamako
-                </h2>
-                <p className="text-xs text-zinc-500 mt-0.5">
-                  Tarification officielle en vigueur pour le calcul automatique des devis clients.
-                </p>
+            <form
+              onSubmit={handleSavePricingRule}
+              className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl p-6 space-y-5 shadow-xl"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-extrabold text-zinc-950 flex items-center gap-2">
+                    <Settings className="w-5 h-5 text-[#FF4D00]" />
+                    Grille Tarifaire Réelle (Envois &amp; Programmation)
+                  </h2>
+                  <p className="text-xs text-zinc-500 mt-0.5">
+                    Les devis clients sont calculés exclusivement à partir de cette grille enregistrée.
+                  </p>
+                </div>
+                <span
+                  className={`px-2.5 py-1 rounded-xl text-[11px] font-extrabold border ${
+                    pricingConfigured
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                      : 'bg-amber-50 border-amber-300 text-amber-800'
+                  }`}
+                >
+                  {pricingConfigured ? 'Tarification configurée' : 'Configuration requise'}
+                </span>
               </div>
 
-              <div className="p-4 bg-zinc-50 rounded-2xl border border-zinc-200 space-y-4">
-                <div>
-                  <label className="text-xs font-bold text-zinc-700 block mb-1.5">
-                    Tarif de Base Intra-Rive (même rive du fleuve Niger)
-                  </label>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="number"
-                      step="250"
-                      value={pricingRule.base_fee_fcfa}
-                      onChange={(e) => updatePricingRule({ base_fee_fcfa: Number(e.target.value) })}
-                      className="w-48 min-h-[42px] px-3 py-2 bg-white border border-zinc-300 rounded-xl text-zinc-950 font-mono font-bold text-sm tabular-nums"
-                    />
-                    <span className="text-xs font-bold text-zinc-500">FCFA</span>
-                  </div>
+              {pricingSaveFeedback && (
+                <div
+                  role="status"
+                  className={`p-3 rounded-2xl border text-xs font-semibold ${
+                    pricingSaveFeedback.type === 'success'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                      : 'bg-rose-50 border-rose-200 text-rose-700'
+                  }`}
+                >
+                  {pricingSaveFeedback.text}
+                </div>
+              )}
+
+              <div className="p-4 bg-zinc-50 rounded-2xl border border-zinc-200 grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+                <div className="sm:col-span-2">
+                  <label className="font-bold text-zinc-700 block mb-1">Nom de la grille tarifaire</label>
+                  <input
+                    type="text"
+                    value={pricingDraft.name}
+                    onChange={(e) => setPricingDraft((p) => ({ ...p, name: e.target.value }))}
+                    className="w-full min-h-[40px] px-3 py-2 bg-white border border-zinc-300 rounded-xl text-zinc-950 font-semibold"
+                  />
                 </div>
 
                 <div>
-                  <label className="text-xs font-bold text-zinc-700 block mb-1.5">
-                    Supplément Traversée du Fleuve Niger (Pont des Martyrs / Roi Fahd / 3ème Pont)
-                  </label>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="number"
-                      step="250"
-                      value={pricingRule.river_crossing_fee_fcfa}
-                      onChange={(e) => updatePricingRule({ river_crossing_fee_fcfa: Number(e.target.value) })}
-                      className="w-48 min-h-[42px] px-3 py-2 bg-white border border-zinc-300 rounded-xl text-zinc-950 font-mono font-bold text-sm tabular-nums"
-                    />
-                    <span className="text-xs font-bold text-zinc-500">FCFA</span>
-                  </div>
+                  <label className="font-bold text-zinc-700 block mb-1">Tarif de base intra-rive (FCFA)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={250}
+                    value={pricingDraft.base_fee_fcfa}
+                    onChange={(e) => setPricingDraft((p) => ({ ...p, base_fee_fcfa: Number(e.target.value) || 0 }))}
+                    className="w-full min-h-[40px] px-3 py-2 bg-white border border-zinc-300 rounded-xl font-mono font-bold"
+                  />
                 </div>
 
                 <div>
-                  <label className="text-xs font-bold text-zinc-700 block mb-1.5">
-                    Supplément Périphérie (Kati, Baguinéda, Koulikoro, etc.)
-                  </label>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="number"
-                      step="500"
-                      value={pricingRule.peripherie_extra_fcfa}
-                      onChange={(e) => updatePricingRule({ peripherie_extra_fcfa: Number(e.target.value) })}
-                      className="w-48 min-h-[42px] px-3 py-2 bg-white border border-zinc-300 rounded-xl text-zinc-950 font-mono font-bold text-sm tabular-nums"
-                    />
-                    <span className="text-xs font-bold text-zinc-500">FCFA</span>
-                  </div>
+                  <label className="font-bold text-zinc-700 block mb-1">Tarif par km (FCFA / km)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={50}
+                    value={pricingDraft.price_per_km_fcfa}
+                    onChange={(e) =>
+                      setPricingDraft((p) => ({ ...p, price_per_km_fcfa: Number(e.target.value) || 0 }))
+                    }
+                    className="w-full min-h-[40px] px-3 py-2 bg-white border border-zinc-300 rounded-xl font-mono font-bold"
+                  />
+                </div>
+
+                <div>
+                  <label className="font-bold text-zinc-700 block mb-1">Supplément traversée fleuve Niger (FCFA)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={250}
+                    value={pricingDraft.river_crossing_fee_fcfa}
+                    onChange={(e) =>
+                      setPricingDraft((p) => ({ ...p, river_crossing_fee_fcfa: Number(e.target.value) || 0 }))
+                    }
+                    className="w-full min-h-[40px] px-3 py-2 bg-white border border-zinc-300 rounded-xl font-mono font-bold"
+                  />
+                </div>
+
+                <div>
+                  <label className="font-bold text-zinc-700 block mb-1">Supplément Périphérie / Kati (FCFA)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={250}
+                    value={pricingDraft.peripherie_extra_fcfa}
+                    onChange={(e) =>
+                      setPricingDraft((p) => ({ ...p, peripherie_extra_fcfa: Number(e.target.value) || 0 }))
+                    }
+                    className="w-full min-h-[40px] px-3 py-2 bg-white border border-zinc-300 rounded-xl font-mono font-bold"
+                  />
+                </div>
+
+                <div>
+                  <label className="font-bold text-zinc-700 block mb-1">Poids inclus sans supplément (kg)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={0.5}
+                    value={pricingDraft.free_weight_kg}
+                    onChange={(e) =>
+                      setPricingDraft((p) => ({ ...p, free_weight_kg: Number(e.target.value) || 0 }))
+                    }
+                    className="w-full min-h-[40px] px-3 py-2 bg-white border border-zinc-300 rounded-xl font-mono font-bold"
+                  />
+                </div>
+
+                <div>
+                  <label className="font-bold text-zinc-700 block mb-1">Supplément poids au-delà (FCFA / kg)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={100}
+                    value={pricingDraft.extra_weight_per_kg_fcfa}
+                    onChange={(e) =>
+                      setPricingDraft((p) => ({ ...p, extra_weight_per_kg_fcfa: Number(e.target.value) || 0 }))
+                    }
+                    className="w-full min-h-[40px] px-3 py-2 bg-white border border-zinc-300 rounded-xl font-mono font-bold"
+                  />
+                </div>
+
+                <div>
+                  <label className="font-bold text-zinc-700 block mb-1">Seuil volume encombrant (cm³)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={5000}
+                    value={pricingDraft.volume_threshold_cm3 ?? 50000}
+                    onChange={(e) =>
+                      setPricingDraft((p) => ({ ...p, volume_threshold_cm3: Number(e.target.value) || 0 }))
+                    }
+                    className="w-full min-h-[40px] px-3 py-2 bg-white border border-zinc-300 rounded-xl font-mono font-bold"
+                  />
+                </div>
+
+                <div>
+                  <label className="font-bold text-zinc-700 block mb-1">Supplément volume encombrant (FCFA)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={250}
+                    value={pricingDraft.volume_surcharge_fcfa ?? 0}
+                    onChange={(e) =>
+                      setPricingDraft((p) => ({ ...p, volume_surcharge_fcfa: Number(e.target.value) || 0 }))
+                    }
+                    className="w-full min-h-[40px] px-3 py-2 bg-white border border-zinc-300 rounded-xl font-mono font-bold"
+                  />
+                </div>
+
+                <div>
+                  <label className="font-bold text-zinc-700 block mb-1">Frais livraison immédiate (FCFA)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={100}
+                    value={pricingDraft.immediate_fee_fcfa ?? 0}
+                    onChange={(e) =>
+                      setPricingDraft((p) => ({ ...p, immediate_fee_fcfa: Number(e.target.value) || 0 }))
+                    }
+                    className="w-full min-h-[40px] px-3 py-2 bg-white border border-zinc-300 rounded-xl font-mono font-bold"
+                  />
+                </div>
+
+                <div>
+                  <label className="font-bold text-zinc-700 block mb-1">Frais livraison programmée (FCFA)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={100}
+                    value={pricingDraft.scheduled_fee_fcfa ?? 0}
+                    onChange={(e) =>
+                      setPricingDraft((p) => ({ ...p, scheduled_fee_fcfa: Number(e.target.value) || 0 }))
+                    }
+                    className="w-full min-h-[40px] px-3 py-2 bg-white border border-zinc-300 rounded-xl font-mono font-bold"
+                  />
+                </div>
+
+                <div>
+                  <label className="font-bold text-zinc-700 block mb-1">Frais de service supplémentaires (FCFA)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={100}
+                    value={pricingDraft.extra_service_fee_fcfa ?? 0}
+                    onChange={(e) =>
+                      setPricingDraft((p) => ({ ...p, extra_service_fee_fcfa: Number(e.target.value) || 0 }))
+                    }
+                    className="w-full min-h-[40px] px-3 py-2 bg-white border border-zinc-300 rounded-xl font-mono font-bold"
+                  />
+                </div>
+
+                <div>
+                  <label className="font-bold text-zinc-700 block mb-1">Minimum de commande (FCFA)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={250}
+                    value={pricingDraft.min_order_fee_fcfa ?? 0}
+                    onChange={(e) =>
+                      setPricingDraft((p) => ({ ...p, min_order_fee_fcfa: Number(e.target.value) || 0 }))
+                    }
+                    className="w-full min-h-[40px] px-3 py-2 bg-white border border-zinc-300 rounded-xl font-mono font-bold"
+                  />
                 </div>
               </div>
-            </div>
+
+              <button
+                type="submit"
+                disabled={pricingSaving}
+                className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-[#FF4D00] hover:bg-orange-500 disabled:opacity-50 text-white rounded-2xl text-xs font-extrabold transition shadow-md"
+              >
+                <Save className="w-4 h-4" />
+                {pricingSaving ? 'Enregistrement en cours...' : 'Enregistrer la grille tarifaire'}
+              </button>
+            </form>
 
             <div className="bg-zinc-950 text-white border border-zinc-800 rounded-3xl p-6 space-y-4 shadow-xl">
               <h2 className="text-base font-extrabold text-white flex items-center gap-2">
@@ -2779,6 +3256,79 @@ export const AdminPortal: React.FC = () => {
                 />
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Refus non-conformité ou Annulation commande */}
+      {complianceModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-[60] bg-black/80 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl max-w-md w-full overflow-hidden shadow-2xl">
+            <div className="bg-zinc-950 text-white px-5 py-4 flex items-center justify-between">
+              <h3 className="text-sm font-extrabold flex items-center gap-2">
+                <Ban className="w-4 h-4 text-rose-400" />
+                {complianceModal.action === 'reject'
+                  ? `Refuser la commande ${complianceModal.order.tracking_number}`
+                  : `Annuler la commande ${complianceModal.order.tracking_number}`}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setComplianceModal(null)}
+                aria-label="Fermer la modale"
+                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-zinc-400 hover:text-white hover:bg-zinc-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleConfirmAdminOrderModal} className="p-5 space-y-4 text-xs">
+              <p className="text-zinc-600 leading-relaxed">
+                {complianceModal.action === 'reject'
+                  ? 'Le colis sera bloqué pour non-conformité, le créneau réservé sera libéré et le client recevra une notification.'
+                  : 'La commande passera en statut Annulée, le créneau réservé sera libéré et les parties concernées seront notifiées.'}
+              </p>
+              <div>
+                <label htmlFor="admin-compliance-reason" className="font-bold text-zinc-800 block mb-1.5">
+                  Motif détaillé
+                </label>
+                <input
+                  id="admin-compliance-reason"
+                  type="text"
+                  required
+                  placeholder={
+                    complianceModal.action === 'reject'
+                      ? 'Ex: Contenu dangereux / article interdit détecté'
+                      : 'Ex: Demande client ou indisponibilité opérationnelle'
+                  }
+                  value={complianceReason}
+                  onChange={(e) => setComplianceReason(e.target.value)}
+                  className="w-full min-h-[42px] px-3 py-2 bg-zinc-50 border border-zinc-300 rounded-xl text-zinc-950"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setComplianceModal(null)}
+                  className="min-h-[40px] px-4 py-2 font-bold text-zinc-600 hover:text-zinc-950 rounded-xl hover:bg-zinc-100"
+                >
+                  Fermer
+                </button>
+                <button
+                  type="submit"
+                  disabled={complianceBusy}
+                  className="min-h-[42px] px-4 py-2 bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-extrabold rounded-xl"
+                >
+                  {complianceBusy
+                    ? 'Traitement...'
+                    : complianceModal.action === 'reject'
+                    ? 'Refuser pour non-conformité'
+                    : 'Confirmer l’annulation'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

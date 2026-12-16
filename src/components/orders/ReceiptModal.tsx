@@ -145,25 +145,78 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ order, payment, isOp
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800 print:divide-gray-200 text-slate-300 print:text-black">
-                <tr>
-                  <td className="py-3 px-3">
-                    <p className="font-medium text-white print:text-black">
-                      {info.cleanDescription ||
-                        (info.isTaxi ? `Transport passager (${info.passengerCount} pers.)` : order.parcel_description)}
-                    </p>
-                    <span className="text-[11px] text-slate-500 print:text-gray-500">
-                      {info.isTaxi ? 'Course Taxi intra-Bamako' : 'Transport urbain intra-Bamako'}
-                    </span>
-                  </td>
-                  <td className="py-3 px-3 text-center">
-                    {info.isTaxi
-                      ? `${info.passengerCount} pass. (${info.vehicleLabel})`
-                      : `${order.parcel_weight_kg || 1} kg`}
-                  </td>
-                  <td className="py-3 px-3 text-right font-mono font-medium">
-                    {formatFCFA(order.delivery_fee_fcfa)}
-                  </td>
-                </tr>
+                {!info.isTaxi && Array.isArray(order.items) && order.items.length > 0 ? (
+                  order.items.map((it, idx) => (
+                    <tr key={it.id || idx}>
+                      <td className="py-2.5 px-3">
+                        <p className="font-medium text-white print:text-black">
+                          {it.quantity}× {it.is_custom_item && it.custom_item_name ? it.custom_item_name : it.item_name}
+                        </p>
+                        <span className="text-[11px] text-slate-400 print:text-gray-600 block">
+                          {it.category_label} · {it.description}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 text-center font-mono">
+                        {it.weight_kg} kg
+                        {it.length_cm && it.width_cm && it.height_cm
+                          ? ` (${it.length_cm}×${it.width_cm}×${it.height_cm})`
+                          : ''}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono text-slate-400 print:text-gray-600">
+                        {idx === 0 ? formatFCFA(order.delivery_fee_fcfa) : 'Inclus'}
+                      </td>
+                    </tr>
+                  ))
+                ) : (
+                  <tr>
+                    <td className="py-3 px-3">
+                      <p className="font-medium text-white print:text-black">
+                        {info.cleanDescription ||
+                          (info.isTaxi ? `Transport passager (${info.passengerCount} pers.)` : order.parcel_description)}
+                      </p>
+                      <span className="text-[11px] text-slate-500 print:text-gray-500">
+                        {info.isTaxi ? 'Course Taxi intra-Bamako' : 'Transport urbain intra-Bamako'}
+                      </span>
+                    </td>
+                    <td className="py-3 px-3 text-center">
+                      {info.isTaxi
+                        ? `${info.passengerCount} pass. (${info.vehicleLabel})`
+                        : `${order.declared_total_weight_kg || order.parcel_weight_kg || 1} kg`}
+                    </td>
+                    <td className="py-3 px-3 text-right font-mono font-medium">
+                      {formatFCFA(order.delivery_fee_fcfa)}
+                    </td>
+                  </tr>
+                )}
+
+                {order.delivery_mode === 'scheduled' && order.scheduled_date && (
+                  <tr>
+                    <td colSpan={2} className="py-2 px-3 text-[11px] text-orange-300 print:text-black">
+                      Livraison programmée (UTC+0 Mali) : {order.scheduled_date}
+                      {order.scheduled_start_at && order.scheduled_end_at
+                        ? ` (${new Date(order.scheduled_start_at).toISOString().slice(11, 16)} - ${new Date(
+                            order.scheduled_end_at
+                          )
+                            .toISOString()
+                            .slice(11, 16)})`
+                        : ''}
+                    </td>
+                    <td className="py-2 px-3 text-right text-[11px] font-mono">Programmée</td>
+                  </tr>
+                )}
+
+                {Array.isArray(order.price_breakdown?.lines) &&
+                  order.price_breakdown!.lines.map((line) => (
+                    <tr key={line.code} className="bg-slate-950/30 print:bg-gray-50">
+                      <td colSpan={2} className="py-1.5 px-3 text-[11px] text-slate-400 print:text-gray-600">
+                        {line.label}
+                      </td>
+                      <td className="py-1.5 px-3 text-right font-mono text-[11px] text-slate-300 print:text-black">
+                        {formatFCFA(line.amount_fcfa)}
+                      </td>
+                    </tr>
+                  ))}
+
                 {!info.isTaxi && order.cod_amount_fcfa && order.cod_amount_fcfa > 0 ? (
                   <tr>
                     <td className="py-2.5 px-3">
