@@ -257,6 +257,7 @@ export const AdminPortal: React.FC = () => {
   const canManageFinance = Boolean(
     currentUser && ['admin', 'comptable'].includes(currentUser.role)
   );
+  const [pendingTopupRequestsCount, setPendingTopupRequestsCount] = useState(0);
 
   const loadPagedClients = useCallback(async () => {
     if (!canManageOperations || !isSupabaseLive) return;
@@ -359,12 +360,32 @@ export const AdminPortal: React.FC = () => {
     }
   }, [canManageOperations, getAuthToken]);
 
+  const loadPendingTopupsCount = useCallback(async () => {
+    if (!canManageFinance) return;
+    try {
+      const token = await getAuthToken();
+      if (!token) return;
+      const res = await apiFetch('/api/wallet/summary', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (res.ok && json?.success) {
+        setPendingTopupRequestsCount(Number(json.pendingTopupRequestsCount || 0));
+      }
+    } catch {
+      // ignore transient poll error
+    }
+  }, [canManageFinance, getAuthToken]);
+
   useEffect(() => {
     if (canManageOperations && (activeTab === 'dashboard' || activeTab === 'pricing')) {
       loadUnverifiedSummary();
       loadPhoneAuthHealth();
     }
-  }, [activeTab, canManageOperations, loadUnverifiedSummary, loadPhoneAuthHealth]);
+    if (canManageFinance && (activeTab === 'dashboard' || activeTab === 'payments')) {
+      void loadPendingTopupsCount();
+    }
+  }, [activeTab, canManageOperations, canManageFinance, loadUnverifiedSummary, loadPhoneAuthHealth, loadPendingTopupsCount]);
 
   const handleSendAdminPhoneOtp = async () => {
     setAdminPhoneFeedback(null);
@@ -1098,6 +1119,11 @@ export const AdminPortal: React.FC = () => {
             }`}
           >
             <CreditCard className="w-4 h-4" /> Paiements &amp; 20 %
+            {pendingTopupRequestsCount > 0 && (
+              <span className="ml-1 px-1.5 py-0.5 rounded bg-emerald-500 text-zinc-950 text-[10px] font-mono font-black">
+                {pendingTopupRequestsCount}
+              </span>
+            )}
           </button>
         )}
 
@@ -1176,6 +1202,32 @@ export const AdminPortal: React.FC = () => {
               platformCapacity={platformCapacity}
               onNavigateTab={handleDashboardNavigate}
             />
+
+            {/* Pending Orange Money 20% deposits alert banner */}
+            {canManageFinance && pendingTopupRequestsCount > 0 && (
+              <div className="p-4 sm:p-5 rounded-3xl bg-white text-zinc-950 border-2 border-emerald-500/50 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-xl">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                    <CreditCard className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h4 className="text-sm font-extrabold text-zinc-950">
+                      {pendingTopupRequestsCount} dépôt(s) Orange Money 20 % en attente de validation
+                    </h4>
+                    <p className="text-xs text-zinc-600 mt-0.5">
+                      Un ou plusieurs livreurs ont envoyé la commission de 20 % sur votre numéro Orange Money et attendent le déblocage.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('payments')}
+                  className="min-h-[44px] px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-extrabold transition shrink-0 shadow-md"
+                >
+                  Valider les dépôts ({pendingTopupRequestsCount})
+                </button>
+              </div>
+            )}
 
             {/* Pending couriers alert banner */}
             {canManageOperations && pendingCouriers.length > 0 && (
@@ -2561,6 +2613,7 @@ export const AdminPortal: React.FC = () => {
             <AdminWalletFinanceSection
               getAuthToken={getAuthToken}
               isPrimaryAdmin={isPrimaryAdmin}
+              onPendingTopupsChange={setPendingTopupRequestsCount}
             />
 
             <div className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl p-5 sm:p-6 space-y-4 shadow-xl">

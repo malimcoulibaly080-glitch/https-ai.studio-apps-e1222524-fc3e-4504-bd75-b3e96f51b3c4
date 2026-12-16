@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { formatFCFA } from '../../lib/currency';
 import type {
   CourierFinancialLedger,
+  CourierTopupRequest,
   CourierWalletEvent,
   PlatformRevenueSummary,
   WalletPolicyConfig,
@@ -14,22 +15,32 @@ import {
   Send,
   RefreshCw,
   ShieldCheck,
+  Smartphone,
+  Clock,
+  XCircle,
 } from 'lucide-react';
 import { apiFetch } from '../../lib/apiClient';
 
 interface AdminWalletFinanceSectionProps {
   getAuthToken: () => Promise<string | null>;
   isPrimaryAdmin: boolean;
+  onPendingTopupsChange?: (pendingCount: number) => void;
 }
 
 export const AdminWalletFinanceSection: React.FC<AdminWalletFinanceSectionProps> = ({
   getAuthToken,
   isPrimaryAdmin,
+  onPendingTopupsChange,
 }) => {
   const [loading, setLoading] = useState(true);
   const [summary, setSummary] = useState<PlatformRevenueSummary | null>(null);
   const [ledgers, setLedgers] = useState<CourierFinancialLedger[]>([]);
   const [events, setEvents] = useState<CourierWalletEvent[]>([]);
+  const [topupRequests, setTopupRequests] = useState<CourierTopupRequest[]>([]);
+  const [reviewAmounts, setReviewAmounts] = useState<Record<string, string>>({});
+  const [rejectReasonById, setRejectReasonById] = useState<Record<string, string>>({});
+  const [rejectOpenId, setRejectOpenId] = useState<string | null>(null);
+  const [reviewingId, setReviewingId] = useState<string | null>(null);
   const [policy, setPolicy] = useState<WalletPolicyConfig>({
     requirePositiveWalletForCash: false,
     minWalletBalanceFcfa: 0,
@@ -75,6 +86,11 @@ export const AdminWalletFinanceSection: React.FC<AdminWalletFinanceSectionProps>
         setSummary(data.platformSummary || null);
         setLedgers(Array.isArray(data.courierLedgers) ? data.courierLedgers : []);
         setEvents(Array.isArray(data.walletEvents) ? data.walletEvents : []);
+        const nextReqs: CourierTopupRequest[] = Array.isArray(data.topupRequests)
+          ? data.topupRequests
+          : [];
+        setTopupRequests(nextReqs);
+        onPendingTopupsChange?.(nextReqs.filter((r) => r.status === 'pending').length);
         if (data.policy) {
           setPolicy(data.policy);
           setOmNumberInput(data.policy.ownerOrangeMoneyNumber || '');
@@ -87,11 +103,64 @@ export const AdminWalletFinanceSection: React.FC<AdminWalletFinanceSectionProps>
     } finally {
       setLoading(false);
     }
-  }, [getAuthToken]);
+  }, [getAuthToken, onPendingTopupsChange]);
 
   useEffect(() => {
     void loadSummary();
   }, [loadSummary]);
+
+  const handleReviewTopupRequest = async (
+    reqItem: CourierTopupRequest,
+    action: 'approve' | 'reject'
+  ) => {
+    const token = await getAuthToken();
+    if (!token) return;
+    setReviewingId(reqItem.id);
+    setFeedback(null);
+    try {
+      const rawAmt = reviewAmounts[reqItem.id];
+      const parsedApproved =
+        rawAmt !== undefined && rawAmt.trim() !== '' ? Math.round(Number(rawAmt)) : reqItem.amount_fcfa;
+      const res = await apiFetch(
+        `/api/admin/courier-wallet/topup-requests/${encodeURIComponent(reqItem.id)}/review`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(
+            action === 'approve'
+              ? { action: 'approve', approvedAmountFcfa: parsedApproved }
+              : {
+                  action: 'reject',
+                  rejectionReason: rejectReasonById[reqItem.id]?.trim() || undefined,
+                }
+          ),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        setFeedback({
+          type: 'error',
+          text: data?.error || 'Impossible de traiter cette demande de dépôt.',
+        });
+        return;
+      }
+
+      setRejectOpenId(null);
+      setFeedback({
+        type: 'success',
+        text:
+          action === 'approve'
+            ? `Dépôt de ${formatFCFA(parsedApproved)} validé et crédité pour ${reqItem.courier_name}. Ses livraisons sont débloquées.`
+            : `Demande de dépôt (${reqItem.transaction_reference}) refusée.`,
+      });
+      await loadSummary();
+    } finally {
+      setReviewingId(null);
+    }
+  };
 
   const handleSavePolicy = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -279,6 +348,206 @@ export const AdminWalletFinanceSection: React.FC<AdminWalletFinanceSectionProps>
           </button>
         </div>
       )}
+
+      {/* Pending Orange Money 20% Deposit Validation Queue */}
+      {(() => {
+        const pendingReqs = topupRequests.filter((r) => r.status === 'pending');
+        const historyReqs = topupRequests.filter((r) => r.status !== 'pending');
+        return (
+          <div className="bg-white text-zinc-950 border-2 border-[#FF4D00]/40 rounded-3xl p-5 sm:p-6 space-y-4 shadow-xl">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-zinc-200 pb-3">
+              <div>
+                <h3 className="text-sm font-extrabold text-zinc-950 flex items-center gap-2">
+                  <Smartphone className="w-4 h-4 text-[#FF4D00]" />
+                  <span>
+                    Demandes de Dépôt Orange Money (20 %) à Valider ({pendingReqs.length})
+                  </span>
+                </h3>
+                <p className="text-xs text-zinc-600 mt-0.5">
+                  Vérifiez la réception du transfert sur votre téléphone Orange Money avant de créditer et débloquer le livreur.
+                </p>
+              </div>
+              {pendingReqs.length > 0 && (
+                <span className="px-3 py-1 rounded-xl bg-amber-100 border border-amber-300 text-amber-900 text-xs font-extrabold self-start sm:self-center">
+                  {pendingReqs.length} en attente de validation
+                </span>
+              )}
+            </div>
+
+            {pendingReqs.length === 0 ? (
+              <p className="text-xs text-zinc-500 py-1">
+                Aucune déclaration de dépôt Orange Money en attente de validation pour le moment.
+              </p>
+            ) : (
+              <div className="space-y-3">
+                {pendingReqs.map((reqItem) => {
+                  const amountVal =
+                    reviewAmounts[reqItem.id] !== undefined
+                      ? reviewAmounts[reqItem.id]
+                      : String(reqItem.amount_fcfa);
+                  const isBusy = reviewingId === reqItem.id;
+                  const isRejectOpen = rejectOpenId === reqItem.id;
+                  return (
+                    <div
+                      key={reqItem.id}
+                      className="p-4 rounded-2xl bg-zinc-50 border border-zinc-200 space-y-3 text-xs"
+                    >
+                      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-extrabold text-sm text-zinc-950">
+                              {reqItem.courier_name}
+                            </span>
+                            <span className="font-mono text-zinc-600">
+                              {reqItem.courier_phone}
+                            </span>
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-900 font-bold text-[11px]">
+                              <Clock className="w-3 h-3" /> En attente
+                            </span>
+                            {reqItem.order_tracking && (
+                              <span className="px-2 py-0.5 rounded bg-zinc-950 text-white font-mono text-[11px] font-bold">
+                                Course {reqItem.order_tracking}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-zinc-700">
+                            <span>
+                              Réf. SMS OM :{' '}
+                              <strong className="font-mono text-zinc-950">
+                                {reqItem.transaction_reference}
+                              </strong>
+                            </span>
+                            <span>
+                              Expéditeur OM :{' '}
+                              <strong className="font-mono text-zinc-950">
+                                {reqItem.sender_orange_money_number || reqItem.courier_phone}
+                              </strong>
+                            </span>
+                            {reqItem.recipient_orange_money_number && (
+                              <span>
+                                Vers :{' '}
+                                <strong className="font-mono text-[#FF4D00]">
+                                  {reqItem.recipient_orange_money_number}
+                                </strong>
+                              </span>
+                            )}
+                          </div>
+                          {reqItem.note && (
+                            <p className="text-[11px] text-zinc-600 italic">« {reqItem.note} »</p>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-end gap-2 shrink-0">
+                          <div>
+                            <label
+                              htmlFor={`review-amt-${reqItem.id}`}
+                              className="text-[10px] font-bold text-zinc-600 block mb-0.5"
+                            >
+                              Montant vérifié (FCFA)
+                            </label>
+                            <input
+                              id={`review-amt-${reqItem.id}`}
+                              type="number"
+                              min={50}
+                              max={5000000}
+                              step={50}
+                              value={amountVal}
+                              onChange={(e) =>
+                                setReviewAmounts((prev) => ({
+                                  ...prev,
+                                  [reqItem.id]: e.target.value,
+                                }))
+                              }
+                              disabled={isBusy}
+                              className="w-32 min-h-[38px] px-2.5 py-1 bg-white border border-zinc-300 rounded-xl font-mono font-black text-zinc-950 tabular-nums"
+                            />
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleReviewTopupRequest(reqItem, 'approve')}
+                            className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl font-extrabold transition shadow-sm"
+                          >
+                            <CheckCircle2 className="w-4 h-4" />
+                            {isBusy ? 'Validation...' : 'Valider le dépôt (Créditer)'}
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() =>
+                              setRejectOpenId((prev) => (prev === reqItem.id ? null : reqItem.id))
+                            }
+                            className="min-h-[38px] inline-flex items-center gap-1 px-3 py-1.5 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 rounded-xl font-bold transition"
+                          >
+                            <XCircle className="w-4 h-4" /> Refuser
+                          </button>
+                        </div>
+                      </div>
+
+                      {isRejectOpen && (
+                        <div className="pt-2 border-t border-zinc-200 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                          <input
+                            type="text"
+                            placeholder="Motif du refus (ex: Transfert introuvable sur Orange Money)"
+                            value={rejectReasonById[reqItem.id] || ''}
+                            onChange={(e) =>
+                              setRejectReasonById((prev) => ({
+                                ...prev,
+                                [reqItem.id]: e.target.value,
+                              }))
+                            }
+                            className="flex-1 min-h-[38px] px-3 py-1.5 bg-white border border-rose-300 rounded-xl text-xs text-zinc-950"
+                          />
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleReviewTopupRequest(reqItem, 'reject')}
+                            className="min-h-[38px] px-4 py-1.5 bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white rounded-xl font-extrabold text-xs"
+                          >
+                            Confirmer le refus
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {historyReqs.length > 0 && (
+              <div className="pt-2 border-t border-zinc-200 space-y-1.5">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-500 block">
+                  Derniers dépôts traités ({historyReqs.length})
+                </span>
+                <div className="divide-y divide-zinc-100">
+                  {historyReqs.slice(0, 5).map((h) => (
+                    <div
+                      key={h.id}
+                      className="py-1.5 flex items-center justify-between gap-2 text-[11px]"
+                    >
+                      <span className="text-zinc-700 truncate">
+                        <strong className="text-zinc-950">{h.courier_name}</strong> · Réf{' '}
+                        <span className="font-mono">{h.transaction_reference}</span>
+                      </span>
+                      <span
+                        className={`font-mono font-bold shrink-0 ${
+                          h.status === 'approved' ? 'text-emerald-700' : 'text-rose-600'
+                        }`}
+                      >
+                        {h.status === 'approved'
+                          ? `Validé (+${formatFCFA(h.approved_amount_fcfa ?? h.amount_fcfa)})`
+                          : 'Refusé'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Real Collection Settings (Orange Money Number + Prepaid Cash Lock) */}
       <div className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl p-5 sm:p-6 space-y-4 shadow-xl">

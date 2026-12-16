@@ -7,7 +7,9 @@ import {
   DEFAULT_COURIER_COMMISSION_PERCENT,
   computeOrderCommissionSplit,
   type CourierFinancialLedger,
+  type CourierTopupRequest,
   type CourierWalletEvent,
+  type WalletMissionBlockInfo,
   type WalletPolicyConfig,
 } from '../../lib/commission';
 import { estimateBamakoDistanceAndDuration } from '../../lib/zones';
@@ -56,6 +58,10 @@ import {
   Flag,
   Scale,
   Ruler,
+  Copy,
+  Check,
+  Smartphone,
+  Lock,
 } from 'lucide-react';
 import { CourierAvailabilityWindow, Order, OrderServiceType } from '../../types';
 
@@ -99,6 +105,19 @@ export const CourierPortal: React.FC = () => {
   const [walletLedger, setWalletLedger] = useState<CourierFinancialLedger | null>(null);
   const [walletEvents, setWalletEvents] = useState<CourierWalletEvent[]>([]);
   const [walletPolicy, setWalletPolicy] = useState<WalletPolicyConfig | null>(null);
+  const [topupRequests, setTopupRequests] = useState<CourierTopupRequest[]>([]);
+  const [reservedCommissionFcfa, setReservedCommissionFcfa] = useState<number>(0);
+  const [availableBalanceFcfa, setAvailableBalanceFcfa] = useState<number>(0);
+
+  // Orange Money 20% blocking & deposit request modal
+  const [walletBlockModal, setWalletBlockModal] = useState<WalletMissionBlockInfo | null>(null);
+  const [depositAmountInput, setDepositAmountInput] = useState('500');
+  const [depositSenderPhone, setDepositSenderPhone] = useState('');
+  const [depositRefInput, setDepositRefInput] = useState('');
+  const [depositNoteInput, setDepositNoteInput] = useState('');
+  const [depositSubmitting, setDepositSubmitting] = useState(false);
+  const [depositFeedback, setDepositFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [copiedOmNumber, setCopiedOmNumber] = useState(false);
 
   // Modal for universal 4-digit Client OTP verification
   const [otpModalOrder, setOtpModalOrder] = useState<Order | null>(null);
@@ -118,6 +137,13 @@ export const CourierPortal: React.FC = () => {
         setWalletLedger(data.ledger || null);
         setWalletEvents(Array.isArray(data.walletEvents) ? data.walletEvents : []);
         setWalletPolicy(data.policy || null);
+        setTopupRequests(Array.isArray(data.topupRequests) ? data.topupRequests : []);
+        setReservedCommissionFcfa(Number(data.reservedInProgressCommissionFcfa || 0));
+        setAvailableBalanceFcfa(
+          Number.isFinite(Number(data.availableBalanceFcfa))
+            ? Number(data.availableBalanceFcfa)
+            : Number(data.ledger?.walletBalanceFcfa || 0)
+        );
       }
     } catch {
       // ignore transient network errors
@@ -305,6 +331,115 @@ export const CourierPortal: React.FC = () => {
     0
   );
 
+  const openWalletBlockModal = (block: WalletMissionBlockInfo) => {
+    const suggestedAmount = Math.max(
+      50,
+      block.minimumDepositRequiredFcfa || block.requiredPlatformShareFcfa || 500
+    );
+    setWalletBlockModal(block);
+    setDepositAmountInput(String(suggestedAmount));
+    setDepositSenderPhone(activeCourier?.phone || '');
+    setDepositRefInput('');
+    setDepositNoteInput('');
+    setDepositFeedback(null);
+    setCopiedOmNumber(false);
+  };
+
+  const openProactiveDepositModal = () => {
+    const currentBal = walletLedger?.walletBalanceFcfa ?? 0;
+    const minBal = walletPolicy?.minWalletBalanceFcfa ?? 0;
+    const needed = Math.max(500, minBal - availableBalanceFcfa + 500);
+    openWalletBlockModal({
+      message:
+        'Envoyez votre dépôt prépayé (20 % commission plateforme) sur le numéro Orange Money de l’administration puis déclarez la référence ci-dessous.',
+      orderId: '',
+      deliveryFeeFcfa: 0,
+      courierRatePercent: Math.round(commissionRate * 100),
+      platformRatePercent: 100 - Math.round(commissionRate * 100),
+      requiredPlatformShareFcfa: 0,
+      walletBalanceFcfa: currentBal,
+      reservedInProgressCommissionFcfa: reservedCommissionFcfa,
+      availableBalanceFcfa,
+      minWalletBalanceFcfa: minBal,
+      minimumDepositRequiredFcfa: Math.max(500, needed),
+      ownerOrangeMoneyNumber: walletPolicy?.ownerOrangeMoneyNumber || '',
+      pendingDeposit: topupRequests.find((r) => r.status === 'pending') || null,
+    });
+  };
+
+  const handleCopyOmNumber = async (num: string) => {
+    if (!num) return;
+    try {
+      await navigator.clipboard.writeText(num);
+      setCopiedOmNumber(true);
+      setTimeout(() => setCopiedOmNumber(false), 2000);
+    } catch {
+      // clipboard fallback unavailable
+    }
+  };
+
+  const handleSubmitTopupRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!walletBlockModal) return;
+    const token = await getAuthToken();
+    if (!token) {
+      setDepositFeedback({ type: 'error', text: 'Session expirée. Veuillez vous reconnecter.' });
+      return;
+    }
+    const parsedAmount = Math.round(Number(depositAmountInput));
+    if (!Number.isFinite(parsedAmount) || parsedAmount < 50) {
+      setDepositFeedback({ type: 'error', text: 'Montant minimum requis : 50 FCFA.' });
+      return;
+    }
+    if (depositRefInput.trim().length < 3) {
+      setDepositFeedback({
+        type: 'error',
+        text: 'Saisissez la référence exacte du SMS Orange Money (min. 3 caractères).',
+      });
+      return;
+    }
+
+    setDepositSubmitting(true);
+    setDepositFeedback(null);
+    try {
+      const res = await apiFetch('/api/courier/wallet/topup-request', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          amountFcfa: parsedAmount,
+          senderPhone: depositSenderPhone.trim(),
+          transactionReference: depositRefInput.trim(),
+          orderId: walletBlockModal.orderId || undefined,
+          orderTracking: walletBlockModal.trackingNumber || undefined,
+          requiredCommissionFcfa: walletBlockModal.requiredPlatformShareFcfa || undefined,
+          note: depositNoteInput.trim() || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        setDepositFeedback({
+          type: 'error',
+          text: data?.error || 'Impossible d’envoyer la demande de validation.',
+        });
+        return;
+      }
+
+      setWalletBlockModal((prev) => (prev ? { ...prev, pendingDeposit: data.request } : null));
+      setDepositRefInput('');
+      setDepositNoteInput('');
+      setDepositFeedback({
+        type: 'success',
+        text: 'Dépôt déclaré ! L’administrateur a été notifié pour valider et débloquer votre livraison.',
+      });
+      await fetchWalletSummary();
+    } finally {
+      setDepositSubmitting(false);
+    }
+  };
+
   const handleAccept = async (orderId: string) => {
     if (!activeCourier || !isApproved) return;
     setActionMessage(null);
@@ -313,10 +448,47 @@ export const CourierPortal: React.FC = () => {
       setActionMessage({ type: 'success', text: result.message });
       setActiveTab('active');
       void fetchWalletSummary();
+    } else if (result.errorCode === 'INSUFFICIENT_WALLET_BALANCE' && result.walletBlock) {
+      openWalletBlockModal(result.walletBlock);
+      setActionMessage({ type: 'error', text: result.message });
+      void fetchWalletSummary();
     } else {
       setActionMessage({ type: 'error', text: result.message });
       void fetchWalletSummary();
     }
+  };
+
+  const handleAdvanceStatus = async (
+    orderId: string,
+    newStatus: 'recuperation_effectuee' | 'en_livraison',
+    note: string
+  ) => {
+    setActionMessage(null);
+    const result = await updateOrderStatus(orderId, newStatus, note);
+    if (result.success) {
+      setActionMessage({
+        type: 'success',
+        text:
+          newStatus === 'en_livraison'
+            ? 'Livraison démarrée avec succès !'
+            : 'Récupération confirmée avec succès !',
+      });
+      void fetchWalletSummary();
+      return;
+    }
+    if (result.errorCode === 'INSUFFICIENT_WALLET_BALANCE' && result.walletBlock) {
+      openWalletBlockModal(result.walletBlock);
+      setActionMessage({
+        type: 'error',
+        text: result.walletBlock.message || result.message || 'Livraison bloquée : dépôt 20 % requis.',
+      });
+      void fetchWalletSummary();
+      return;
+    }
+    setActionMessage({
+      type: 'error',
+      text: result.message || 'Impossible de mettre à jour la course.',
+    });
   };
 
   const handleOpenRefusalModal = (order: Order) => {
@@ -1400,7 +1572,7 @@ export const CourierPortal: React.FC = () => {
                             <button
                               type="button"
                               onClick={() =>
-                                updateOrderStatus(
+                                void handleAdvanceStatus(
                                   ord.id,
                                   'recuperation_effectuee',
                                   ordInfo.isTaxi
@@ -1433,7 +1605,7 @@ export const CourierPortal: React.FC = () => {
                           <button
                             type="button"
                             onClick={() =>
-                              updateOrderStatus(
+                              void handleAdvanceStatus(
                                 ord.id,
                                 'en_livraison',
                                 ordInfo.isTaxi
@@ -1674,26 +1846,110 @@ export const CourierPortal: React.FC = () => {
               </div>
             </div>
 
-            {(walletPolicy?.ownerOrangeMoneyNumber || (walletLedger?.walletBalanceFcfa ?? 0) < 0) && (
-              <div className="bg-zinc-950 border border-zinc-800 text-white rounded-3xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs shadow-lg">
-                <div>
+            {(walletPolicy?.requirePositiveWalletForCash ||
+              walletPolicy?.ownerOrangeMoneyNumber ||
+              (walletLedger?.walletBalanceFcfa ?? 0) < 0) && (
+              <div className="bg-zinc-950 border border-zinc-800 text-white rounded-3xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-xs shadow-lg">
+                <div className="space-y-1">
                   <span className="font-extrabold text-sm block text-[#FF4D00]">
-                    Recharger votre Solde Prépayé BKO
+                    Recharger votre Solde Prépayé BKO (20 % Orange Money)
                   </span>
-                  <p className="text-zinc-300 mt-0.5">
+                  <p className="text-zinc-300 leading-relaxed">
                     {walletPolicy?.ownerOrangeMoneyNumber
-                      ? `Envoyez votre avance par Orange Money au ${walletPolicy.ownerOrangeMoneyNumber} puis transmettez la référence à l’administrateur pour créditer votre solde.`
-                      : 'Contactez l’administrateur pour créditer votre solde prépayé (commission plateforme de 20 % sur les courses en espèces).'}
+                      ? `Envoyez votre dépôt par Orange Money au ${walletPolicy.ownerOrangeMoneyNumber} puis déclarez la référence ici pour validation par l’administrateur.`
+                      : 'Déclarez votre dépôt de commission plateforme (20 % sur les courses en espèces) pour débloquer vos livraisons.'}
                   </p>
+                  {reservedCommissionFcfa > 0 && (
+                    <p className="text-[11px] text-amber-300 font-mono tabular-nums">
+                      Réservé courses en cours : {formatFCFA(reservedCommissionFcfa)} · Disponible :{' '}
+                      {formatFCFA(availableBalanceFcfa)}
+                    </p>
+                  )}
                 </div>
-                {walletLedger && walletLedger.netOwedToCourierFcfa > 0 && (
-                  <div className="shrink-0 text-right font-mono tabular-nums">
-                    <span className="text-[11px] text-zinc-400 block">À recevoir (Orange Money)</span>
-                    <span className="text-sm font-black text-emerald-400">
-                      {formatFCFA(walletLedger.netOwedToCourierFcfa)}
-                    </span>
-                  </div>
-                )}
+                <div className="flex flex-wrap items-center gap-3 shrink-0">
+                  {walletLedger && walletLedger.netOwedToCourierFcfa > 0 && (
+                    <div className="text-right font-mono tabular-nums">
+                      <span className="text-[11px] text-zinc-400 block">À recevoir (OM)</span>
+                      <span className="text-sm font-black text-emerald-400">
+                        {formatFCFA(walletLedger.netOwedToCourierFcfa)}
+                      </span>
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={openProactiveDepositModal}
+                    className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 bg-[#FF4D00] hover:bg-orange-500 text-white rounded-xl text-xs font-extrabold transition shadow-md whitespace-nowrap"
+                  >
+                    <Smartphone className="w-4 h-4" />
+                    Déposer mes 20 % (Orange Money)
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {topupRequests.length > 0 && (
+              <div className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl p-5 space-y-3 shadow-sm">
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="text-xs font-extrabold uppercase tracking-wider text-zinc-700">
+                    Mes Déclarations de Dépôt Orange Money ({topupRequests.length})
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={() => void fetchWalletSummary()}
+                    className="text-xs font-bold text-[#FF4D00] hover:underline inline-flex items-center gap-1"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" /> Actualiser
+                  </button>
+                </div>
+                <div className="divide-y divide-zinc-100">
+                  {topupRequests.slice(0, 10).map((reqItem) => (
+                    <div
+                      key={reqItem.id}
+                      className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono font-black text-zinc-950">
+                            Réf : {reqItem.transaction_reference}
+                          </span>
+                          {reqItem.order_tracking && (
+                            <span className="px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-700 font-mono text-[10px] font-bold">
+                              Course {reqItem.order_tracking}
+                            </span>
+                          )}
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-extrabold uppercase ${
+                              reqItem.status === 'approved'
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                : reqItem.status === 'rejected'
+                                ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                                : 'bg-amber-50 text-amber-800 border border-amber-200'
+                            }`}
+                          >
+                            {reqItem.status === 'approved'
+                              ? 'Validé'
+                              : reqItem.status === 'rejected'
+                              ? 'Refusé'
+                              : 'En attente admin'}
+                          </span>
+                        </div>
+                        {reqItem.rejection_reason && reqItem.status === 'rejected' && (
+                          <p className="text-[11px] text-rose-600 font-semibold">
+                            Motif : {reqItem.rejection_reason}
+                          </p>
+                        )}
+                      </div>
+                      <div className="text-right shrink-0">
+                        <span className="font-mono tabular-nums font-black text-zinc-950 block">
+                          {formatFCFA(reqItem.approved_amount_fcfa ?? reqItem.amount_fcfa)}
+                        </span>
+                        <span className="text-[10px] font-mono text-zinc-400">
+                          {new Date(reqItem.created_at).toLocaleDateString('fr-FR')}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
 
@@ -1934,6 +2190,272 @@ export const CourierPortal: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+      {/* MODAL BLOCAGE LIVRAISON : COMMISSION 20 % ORANGE MONEY */}
+      {walletBlockModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="wallet-block-modal-title"
+          className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-black/85 backdrop-blur-xs overflow-y-auto"
+        >
+          <div className="bg-white text-zinc-950 border border-zinc-200 rounded-3xl max-w-lg w-full overflow-hidden shadow-2xl my-auto">
+            <div className="bg-zinc-950 text-white px-6 py-4 flex items-center justify-between gap-3">
+              <div id="wallet-block-modal-title" className="flex items-center gap-2.5 font-extrabold text-sm">
+                <div className="w-8 h-8 rounded-xl bg-rose-500/20 border border-rose-500/40 flex items-center justify-center text-rose-400 shrink-0">
+                  <Lock className="w-4 h-4" />
+                </div>
+                <span>
+                  {walletBlockModal.orderId
+                    ? `Livraison bloquée${walletBlockModal.trackingNumber ? ` · ${walletBlockModal.trackingNumber}` : ''}`
+                    : 'Recharger mon solde (20 % Orange Money)'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWalletBlockModal(null)}
+                aria-label="Fermer la fenêtre de blocage Orange Money"
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-zinc-400 hover:text-white hover:bg-zinc-800 transition"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 sm:p-6 space-y-4 text-xs max-h-[85vh] overflow-y-auto">
+              <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-900 space-y-1">
+                <div className="font-extrabold flex items-center gap-1.5 text-rose-700">
+                  <ShieldAlert className="w-4 h-4 shrink-0" />
+                  <span>Versement préalable de la part plateforme ({walletBlockModal.platformRatePercent} %) requis</span>
+                </div>
+                <p className="leading-relaxed text-rose-800">{walletBlockModal.message}</p>
+              </div>
+
+              {/* Financial breakdown */}
+              <div className="grid grid-cols-2 gap-2.5 bg-zinc-50 border border-zinc-200 rounded-2xl p-3.5">
+                {walletBlockModal.deliveryFeeFcfa > 0 && (
+                  <>
+                    <div>
+                      <span className="text-[11px] text-zinc-500 block">Montant de la course</span>
+                      <strong className="font-mono text-zinc-950 text-sm tabular-nums">
+                        {formatFCFA(walletBlockModal.deliveryFeeFcfa)}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="text-[11px] text-zinc-500 block">
+                        Part plateforme ({walletBlockModal.platformRatePercent} %)
+                      </span>
+                      <strong className="font-mono text-[#FF4D00] text-sm tabular-nums">
+                        {formatFCFA(walletBlockModal.requiredPlatformShareFcfa)}
+                      </strong>
+                    </div>
+                  </>
+                )}
+                <div>
+                  <span className="text-[11px] text-zinc-500 block">Solde prépayé actuel</span>
+                  <strong
+                    className={`font-mono text-sm tabular-nums ${
+                      walletBlockModal.walletBalanceFcfa < 0 ? 'text-rose-600' : 'text-zinc-950'
+                    }`}
+                  >
+                    {formatFCFA(walletBlockModal.walletBalanceFcfa)}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-[11px] text-zinc-500 block">
+                    Disponible (après courses en cours)
+                  </span>
+                  <strong
+                    className={`font-mono text-sm tabular-nums ${
+                      walletBlockModal.availableBalanceFcfa < 0 ? 'text-rose-600' : 'text-emerald-700'
+                    }`}
+                  >
+                    {formatFCFA(walletBlockModal.availableBalanceFcfa)}
+                  </strong>
+                </div>
+                {walletBlockModal.reservedInProgressCommissionFcfa > 0 && (
+                  <div>
+                    <span className="text-[11px] text-zinc-500 block">Réservé courses en cours</span>
+                    <strong className="font-mono text-amber-700 text-sm tabular-nums">
+                      {formatFCFA(walletBlockModal.reservedInProgressCommissionFcfa)}
+                    </strong>
+                  </div>
+                )}
+                {walletBlockModal.minWalletBalanceFcfa > 0 && (
+                  <div>
+                    <span className="text-[11px] text-zinc-500 block">Seuil minimum requis</span>
+                    <strong className="font-mono text-zinc-950 text-sm tabular-nums">
+                      {formatFCFA(walletBlockModal.minWalletBalanceFcfa)}
+                    </strong>
+                  </div>
+                )}
+              </div>
+
+              {/* Admin Orange Money Number Box */}
+              <div className="p-4 rounded-2xl bg-zinc-950 text-white space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] uppercase tracking-wider font-bold text-[#FF4D00]">
+                    Numéro Orange Money de l’Administration
+                  </span>
+                  <span className="text-[11px] font-mono text-zinc-400">
+                    Dépôt min. : {formatFCFA(walletBlockModal.minimumDepositRequiredFcfa)}
+                  </span>
+                </div>
+                {walletBlockModal.ownerOrangeMoneyNumber ? (
+                  <div className="flex items-center justify-between gap-3 pt-1">
+                    <span className="font-mono text-xl font-black tracking-wide text-white select-all">
+                      {walletBlockModal.ownerOrangeMoneyNumber}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyOmNumber(walletBlockModal.ownerOrangeMoneyNumber)}
+                      className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#FF4D00] hover:bg-orange-500 text-white text-xs font-extrabold transition shrink-0"
+                    >
+                      {copiedOmNumber ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedOmNumber ? 'Copié' : 'Copier'}</span>
+                    </button>
+                  </div>
+                ) : (
+                  <p className="text-xs text-amber-300">
+                    Numéro Orange Money admin non configuré. Contactez l’administrateur avant de démarrer.
+                  </p>
+                )}
+              </div>
+
+              {/* Pending declaration status if already submitted */}
+              {walletBlockModal.pendingDeposit && (
+                <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-amber-950 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-extrabold flex items-center gap-1.5 text-amber-900">
+                      <Clock className="w-4 h-4 text-amber-600 shrink-0" />
+                      Dépôt en attente de validation admin
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void fetchWalletSummary()}
+                      className="text-[11px] font-extrabold text-[#FF4D00] hover:underline inline-flex items-center gap-1"
+                    >
+                      <RefreshCw className="w-3 h-3" /> Vérifier
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-amber-900">
+                    Montant déclaré :{' '}
+                    <strong className="font-mono">
+                      {formatFCFA(walletBlockModal.pendingDeposit.amount_fcfa)}
+                    </strong>{' '}
+                    · Réf SMS :{' '}
+                    <strong className="font-mono">
+                      {walletBlockModal.pendingDeposit.transaction_reference}
+                    </strong>
+                  </p>
+                </div>
+              )}
+
+              {/* Deposit declaration form */}
+              <form onSubmit={handleSubmitTopupRequest} className="space-y-3 border-t border-zinc-200 pt-4">
+                <h4 className="font-extrabold text-zinc-950 text-xs uppercase tracking-wider">
+                  Déclarer mon transfert Orange Money
+                </h4>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="om-deposit-amount" className="font-bold text-zinc-800 block mb-1">
+                      Montant envoyé (FCFA) *
+                    </label>
+                    <input
+                      id="om-deposit-amount"
+                      type="number"
+                      min={50}
+                      max={5000000}
+                      step={50}
+                      required
+                      value={depositAmountInput}
+                      onChange={(e) => setDepositAmountInput(e.target.value)}
+                      className="w-full min-h-[42px] px-3 py-2 bg-zinc-50 border border-zinc-300 rounded-xl font-mono font-bold text-zinc-950 outline-hidden focus:bg-white focus:border-[#FF4D00]"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="om-deposit-sender" className="font-bold text-zinc-800 block mb-1">
+                      Votre numéro Orange Money
+                    </label>
+                    <input
+                      id="om-deposit-sender"
+                      type="tel"
+                      placeholder="+223 70 00 00 00"
+                      value={depositSenderPhone}
+                      onChange={(e) => setDepositSenderPhone(e.target.value)}
+                      className="w-full min-h-[42px] px-3 py-2 bg-zinc-50 border border-zinc-300 rounded-xl font-mono text-zinc-950 outline-hidden focus:bg-white focus:border-[#FF4D00]"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="om-deposit-ref" className="font-bold text-zinc-800 block mb-1">
+                    Référence / ID transaction SMS Orange Money *
+                  </label>
+                  <input
+                    id="om-deposit-ref"
+                    type="text"
+                    required
+                    placeholder="Ex: PP261216.1430.C12345"
+                    value={depositRefInput}
+                    onChange={(e) => setDepositRefInput(e.target.value)}
+                    className="w-full min-h-[42px] px-3 py-2 bg-zinc-50 border border-zinc-300 rounded-xl font-mono text-zinc-950 outline-hidden focus:bg-white focus:border-[#FF4D00]"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="om-deposit-note" className="font-bold text-zinc-800 block mb-1">
+                    Note pour l’administrateur (facultatif)
+                  </label>
+                  <input
+                    id="om-deposit-note"
+                    type="text"
+                    placeholder="Ex: Dépôt pour les 20 % de la course"
+                    value={depositNoteInput}
+                    onChange={(e) => setDepositNoteInput(e.target.value)}
+                    className="w-full min-h-[42px] px-3 py-2 bg-zinc-50 border border-zinc-300 rounded-xl text-zinc-950 outline-hidden focus:bg-white focus:border-[#FF4D00]"
+                  />
+                </div>
+
+                {depositFeedback && (
+                  <div
+                    role={depositFeedback.type === 'error' ? 'alert' : 'status'}
+                    className={`p-3 rounded-2xl border text-xs font-semibold flex items-center gap-2 ${
+                      depositFeedback.type === 'success'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-rose-50 border-rose-200 text-rose-700'
+                    }`}
+                  >
+                    {depositFeedback.type === 'success' ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                    )}
+                    <span>{depositFeedback.text}</span>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setWalletBlockModal(null)}
+                    className="min-h-[42px] px-4 py-2 font-bold text-zinc-600 hover:text-zinc-950 rounded-xl hover:bg-zinc-100"
+                  >
+                    Fermer
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={depositSubmitting}
+                    className="min-h-[44px] px-5 py-2 bg-[#FF4D00] hover:bg-orange-500 disabled:opacity-50 text-white font-extrabold rounded-xl shadow-md transition flex items-center gap-1.5"
+                  >
+                    <ShieldCheck className="w-4 h-4" />
+                    {depositSubmitting ? 'Envoi en cours...' : 'Envoyer pour validation admin'}
+                  </button>
+                </div>
+              </form>
+            </div>
           </div>
         </div>
       )}

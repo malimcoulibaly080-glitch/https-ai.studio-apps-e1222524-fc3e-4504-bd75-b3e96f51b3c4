@@ -1849,6 +1849,7 @@ test('E2E HTTP Lifecycle & Security Hardening Tests (Auth, RBAC, RLS isolation, 
     const adminPricingRes = await post(
       '/api/admin/pricing',
       {
+        id: 'price-default-bko',
         name: 'Tarif Réel Bamako 2026',
         base_fee_fcfa: 1500,
         price_per_km_fcfa: 100,
@@ -1867,6 +1868,10 @@ test('E2E HTTP Lifecycle & Security Hardening Tests (Auth, RBAC, RLS isolation, 
     );
     assert.equal(adminPricingRes.status, 200);
     assert.equal(adminPricingRes.data.pricingConfigured, true);
+    assert.match(
+      String(adminPricingRes.data.pricingRule?.id || ''),
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+    );
 
     // Upload photo colis PNG valide + rejet SVG
     const svgRejectRes = await post(
@@ -2190,6 +2195,183 @@ test('E2E HTTP Lifecycle & Security Hardening Tests (Auth, RBAC, RLS isolation, 
     const availFreedRes = await get(`/api/scheduling/availability?date=${futureDate}`, clientToken);
     const slotFreed = availFreedRes.data.slots.find((s: any) => s.id === createdSlotId);
     assert.equal(slotFreed.remaining_capacity, 1);
+
+    setTestPricingRuleForE2e(undefined);
+
+    // 32. Blocage livraison 20 % Orange Money + déclaration dépôt livreur + validation/refus administrateur
+    const omPolicy1 = await post(
+      '/api/admin/wallet-policy',
+      { requirePositiveWalletForCash: true, minWalletBalanceFcfa: 0, ownerOrangeMoneyNumber: '+223 82 40 32 33' },
+      adminToken
+    );
+    assert.equal(omPolicy1.status, 200);
+
+    // Commande cash -> calcul du tarif réel serveur (et de sa commission 20 %)
+    const gateOrderRes = await post(
+      '/api/orders/create',
+      {
+        pickup_commune: 'Commune IV',
+        pickup_quartier: 'ACI 2000',
+        pickup_address: 'Rue OM 1',
+        pickup_contact_name: 'Client OM Gate',
+        pickup_contact_phone: '+22376999900',
+        delivery_commune: 'Commune V',
+        delivery_quartier: 'Badalabougou',
+        delivery_address: 'Rue OM 2',
+        delivery_contact_name: 'Dest OM Gate',
+        delivery_contact_phone: '+22376888800',
+        parcel_description: 'Colis test blocage 20% OM',
+        payment_method: 'especes',
+      },
+      clientToken
+    );
+    assert.equal(gateOrderRes.status, 201);
+    const gateOrder = gateOrderRes.data.order;
+    // Lire le taux plateforme réel de courier1 (75 % livreur / 25 % plateforme)
+    const c1WalletInit = await get('/api/wallet/summary', c1Token);
+    assert.equal(c1WalletInit.status, 200);
+    const c1PlatformPercent = Number(c1WalletInit.data.ledger?.platformRatePercent ?? 20);
+    const expectedShareFcfa = Math.round(
+      (Number(gateOrder.delivery_fee_fcfa) * c1PlatformPercent) / 100
+    );
+    const c1InitAvail = Number(c1WalletInit.data.availableBalanceFcfa || 0);
+    const neededToCoverOnce = expectedShareFcfa - c1InitAvail;
+    if (neededToCoverOnce > 0) {
+      const prepTopup = await post(
+        '/api/admin/courier-wallet/topup',
+        { courierId: courier1Id, amountFcfa: neededToCoverOnce, reference: 'PREP-EXACT', method: 'orange_money' },
+        adminToken
+      );
+      assert.equal(prepTopup.status, 200);
+    }
+
+    const gateAcceptOk = await post(
+      '/api/orders/accept-mission',
+      { orderId: gateOrder.id, courierId: courier1Id },
+      c1Token
+    );
+    assert.equal(gateAcceptOk.status, 200);
+
+    const gatePickupOk = await post(
+      '/api/orders/update-status',
+      { orderId: gateOrder.id, newStatus: 'recuperation_effectuee' },
+      c1Token
+    );
+    assert.equal(gatePickupOk.status, 200);
+
+    // L'administrateur exige un seuil minimum de 500 FCFA -> bloque le passage "En livraison"
+    const omPolicy2 = await post(
+      '/api/admin/wallet-policy',
+      { requirePositiveWalletForCash: true, minWalletBalanceFcfa: 500, ownerOrangeMoneyNumber: '+223 82 40 32 33' },
+      adminToken
+    );
+    assert.equal(omPolicy2.status, 200);
+
+    const blockedTransitRes = await post(
+      '/api/orders/update-status',
+      { orderId: gateOrder.id, newStatus: 'en_livraison' },
+      c1Token
+    );
+    assert.equal(blockedTransitRes.status, 403);
+    assert.equal(blockedTransitRes.data.error_code, 'INSUFFICIENT_WALLET_BALANCE');
+    assert.equal(blockedTransitRes.data.ownerOrangeMoneyNumber, '+223 82 40 32 33');
+    assert.equal(blockedTransitRes.data.requiredPlatformShareFcfa, expectedShareFcfa);
+    assert.equal(blockedTransitRes.data.minimumDepositRequiredFcfa, Math.max(expectedShareFcfa, 500));
+
+    // Le livreur déclare son dépôt Orange Money de expectedShareFcfa
+    const reqCreateRes = await post(
+      '/api/courier/wallet/topup-request',
+      {
+        amountFcfa: expectedShareFcfa,
+        senderPhone: '+223 70 00 00 01',
+        transactionReference: 'PP261216.E2E.001',
+        orderId: gateOrder.id,
+        orderTracking: gateOrder.tracking_number,
+        requiredCommissionFcfa: expectedShareFcfa,
+        note: 'Envoi 20% OM',
+      },
+      c1Token
+    );
+    assert.equal(reqCreateRes.status, 201);
+    const reqId = reqCreateRes.data.request.id as string;
+    assert.equal(reqCreateRes.data.request.status, 'pending');
+
+    // Doublon avec la même référence en attente -> 409
+    const dupReqRes = await post(
+      '/api/courier/wallet/topup-request',
+      { amountFcfa: 400, transactionReference: 'PP261216.E2E.001' },
+      c1Token
+    );
+    assert.equal(dupReqRes.status, 409);
+
+    // Tant que l'admin n'a pas validé, la livraison reste bloquée et pendingDeposit est renvoyé
+    const stillBlockedRes = await post(
+      '/api/orders/update-status',
+      { orderId: gateOrder.id, newStatus: 'en_livraison' },
+      c1Token
+    );
+    assert.equal(stillBlockedRes.status, 403);
+    assert.equal(stillBlockedRes.data.pendingDeposit?.transaction_reference, 'PP261216.E2E.001');
+
+    // Client et livreur ne peuvent pas valider eux-mêmes le dépôt -> 403
+    const courierSelfApprove = await post(
+      `/api/admin/courier-wallet/topup-requests/${encodeURIComponent(reqId)}/review`,
+      { action: 'approve' },
+      c1Token
+    );
+    assert.equal(courierSelfApprove.status, 403);
+
+    const adminListWithPending = await get('/api/wallet/summary', adminToken);
+    assert.equal(adminListWithPending.status, 200);
+    assert.ok(adminListWithPending.data.pendingTopupRequestsCount >= 1);
+
+    // L'administrateur valide le dépôt (500 FCFA) -> le livreur est crédité et débloqué
+    const approveReqRes = await post(
+      `/api/admin/courier-wallet/topup-requests/${encodeURIComponent(reqId)}/review`,
+      { action: 'approve', approvedAmountFcfa: 500 },
+      adminToken
+    );
+    assert.equal(approveReqRes.status, 200);
+    assert.equal(approveReqRes.data.request.status, 'approved');
+    assert.equal(approveReqRes.data.event.amount_fcfa, 500);
+
+    // Re-validation d'une demande déjà traitée -> 409
+    const doubleApproveRes = await post(
+      `/api/admin/courier-wallet/topup-requests/${encodeURIComponent(reqId)}/review`,
+      { action: 'approve' },
+      adminToken
+    );
+    assert.equal(doubleApproveRes.status, 409);
+
+    // Maintenant le livreur peut passer "En livraison" avec succès (200)
+    const unblockedTransitRes = await post(
+      '/api/orders/update-status',
+      { orderId: gateOrder.id, newStatus: 'en_livraison' },
+      c1Token
+    );
+    assert.equal(unblockedTransitRes.status, 200);
+    assert.equal(unblockedTransitRes.data.order.status, 'en_livraison');
+
+    // Vérifier le rejet d'un faux dépôt : ne crédite pas le portefeuille
+    const fakeReqRes = await post(
+      '/api/courier/wallet/topup-request',
+      { amountFcfa: 1000, transactionReference: 'FAKE-OM-999' },
+      c1Token
+    );
+    assert.equal(fakeReqRes.status, 201);
+    const walletBeforeReject = await get('/api/wallet/summary', c1Token);
+    const topupsBeforeReject = walletBeforeReject.data.ledger.walletTopupsFcfa;
+
+    const rejectReqRes = await post(
+      `/api/admin/courier-wallet/topup-requests/${encodeURIComponent(fakeReqRes.data.request.id)}/review`,
+      { action: 'reject', rejectionReason: 'Transaction introuvable sur Orange Money' },
+      adminToken
+    );
+    assert.equal(rejectReqRes.status, 200);
+    assert.equal(rejectReqRes.data.request.status, 'rejected');
+
+    const walletAfterReject = await get('/api/wallet/summary', c1Token);
+    assert.equal(walletAfterReject.data.ledger.walletTopupsFcfa, topupsBeforeReject);
 
     setTestPricingRuleForE2e(undefined);
   } finally {

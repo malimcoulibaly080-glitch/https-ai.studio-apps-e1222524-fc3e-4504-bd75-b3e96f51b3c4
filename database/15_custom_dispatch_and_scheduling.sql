@@ -252,6 +252,10 @@ CREATE INDEX IF NOT EXISTS idx_order_items_order_id
 -- 7. EXTENSION RÉELLE DE PUBLIC.DELIVERY_PRICING (PARAMÈTRES ADMIN COMPLETS)
 -- ------------------------------------------------------------------------------
 ALTER TABLE public.delivery_pricing
+  ADD COLUMN IF NOT EXISTS name TEXT,
+  ADD COLUMN IF NOT EXISTS river_crossing_fee_fcfa NUMERIC(10,2) NOT NULL DEFAULT 500,
+  ADD COLUMN IF NOT EXISTS extra_weight_per_kg_fcfa NUMERIC(10,2) NOT NULL DEFAULT 250,
+  ADD COLUMN IF NOT EXISTS peripherie_extra_fcfa NUMERIC(10,2) NOT NULL DEFAULT 1000,
   ADD COLUMN IF NOT EXISTS price_per_km_fcfa NUMERIC(10,2) NOT NULL DEFAULT 0,
   ADD COLUMN IF NOT EXISTS free_weight_kg NUMERIC(6,2) NOT NULL DEFAULT 2.0,
   ADD COLUMN IF NOT EXISTS volume_surcharge_fcfa NUMERIC(10,2) NOT NULL DEFAULT 0,
@@ -260,7 +264,8 @@ ALTER TABLE public.delivery_pricing
   ADD COLUMN IF NOT EXISTS scheduled_fee_fcfa NUMERIC(10,2) NOT NULL DEFAULT 0,
   ADD COLUMN IF NOT EXISTS extra_service_fee_fcfa NUMERIC(10,2) NOT NULL DEFAULT 0,
   ADD COLUMN IF NOT EXISTS min_order_fee_fcfa NUMERIC(10,2) NOT NULL DEFAULT 0,
-  ADD COLUMN IF NOT EXISTS pricing_configured_by_admin BOOLEAN NOT NULL DEFAULT false;
+  ADD COLUMN IF NOT EXISTS pricing_configured_by_admin BOOLEAN NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
 
 -- ------------------------------------------------------------------------------
 -- 8. BUCKET PRIVÉ SUPABASE STORAGE POUR LES PHOTOS DES COLIS ('order-photos')

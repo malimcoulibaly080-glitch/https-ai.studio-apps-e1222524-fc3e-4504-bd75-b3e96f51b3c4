@@ -39,23 +39,24 @@ import { isPricingRuleConfigured } from '../lib/pricingEngine';
 import { getMaliNowParts } from '../lib/scheduling';
 import type { TelemetryPoint } from '../lib/nativeGps';
 import type { AdminDashboardKPIs } from '../lib/adminStats';
+import type { WalletMissionBlockInfo } from '../lib/commission';
 import { useAuth } from './AuthContext';
 
 export const DEFAULT_PRICING: DeliveryPricingRule = {
-  id: 'price-default-bko',
+  id: '',
   name: 'Grille Standard Bamako Logistics',
-  base_fee_fcfa: 1500,
-  price_per_km_fcfa: 0,
+  base_fee_fcfa: 1000,
+  price_per_km_fcfa: 100,
   river_crossing_fee_fcfa: 500,
-  extra_weight_per_kg_fcfa: 250,
+  extra_weight_per_kg_fcfa: 300,
   free_weight_kg: 2,
   peripherie_extra_fcfa: 1000,
-  volume_surcharge_fcfa: 0,
+  volume_surcharge_fcfa: 500,
   volume_threshold_cm3: 50000,
   immediate_fee_fcfa: 0,
-  scheduled_fee_fcfa: 0,
-  extra_service_fee_fcfa: 0,
-  min_order_fee_fcfa: 0,
+  scheduled_fee_fcfa: 200,
+  extra_service_fee_fcfa: 500,
+  min_order_fee_fcfa: 1000,
   pricing_configured_by_admin: false,
   is_active: true,
 };
@@ -263,9 +264,26 @@ interface DataContextType {
   ) => Promise<{ success: boolean; error?: string }>;
   cancelOrder: (orderId: string, reason?: string) => Promise<{ success: boolean; error?: string }>;
 
-  updateOrderStatus: (orderId: string, newStatus: OrderStatus, note?: string) => Promise<boolean>;
+  updateOrderStatus: (
+    orderId: string,
+    newStatus: OrderStatus,
+    note?: string
+  ) => Promise<{
+    success: boolean;
+    message?: string;
+    errorCode?: string;
+    walletBlock?: WalletMissionBlockInfo;
+  }>;
   assignCourier: (orderId: string, courierId: string) => Promise<void>;
-  acceptMission: (orderId: string, courierId: string) => Promise<{ success: boolean; message: string }>;
+  acceptMission: (
+    orderId: string,
+    courierId: string
+  ) => Promise<{
+    success: boolean;
+    message: string;
+    errorCode?: string;
+    walletBlock?: WalletMissionBlockInfo;
+  }>;
   confirmDeliveryOtp: (orderId: string, courierId: string, otpCode: string) => Promise<{ success: boolean; message: string }>;
   confirmDeliveryCod: (orderId: string, courierId: string, confirmationCode: string) => Promise<{ success: boolean; message: string }>;
   reconcileCashPayment: (paymentId: string, notes?: string) => Promise<void>;
@@ -1638,15 +1656,31 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const updateOrderStatus = async (orderId: string, newStatus: OrderStatus, note?: string): Promise<boolean> => {
+  const updateOrderStatus = async (
+    orderId: string,
+    newStatus: OrderStatus,
+    note?: string
+  ): Promise<{
+    success: boolean;
+    message?: string;
+    errorCode?: string;
+    walletBlock?: WalletMissionBlockInfo;
+  }> => {
     const targetOrder = orders.find((o) => o.id === orderId);
-    if (!targetOrder) return false;
+    if (!targetOrder) {
+      return { success: false, message: 'Commande introuvable.' };
+    }
     if (!isValidStatusTransition(targetOrder.status, newStatus)) {
-      return false;
+      return { success: false, message: 'Transition de statut non autorisée.' };
     }
 
     const token = await getAuthToken();
-    if (!token) return false;
+    if (!token) {
+      return {
+        success: false,
+        message: 'Votre session a expiré ou a été déconnectée. Veuillez vous reconnecter.',
+      };
+    }
 
     try {
       const apiRes = await apiFetch('/api/orders/update-status', {
@@ -1658,9 +1692,21 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         body: JSON.stringify({ orderId, newStatus, note }),
       });
 
-      const resData = await apiRes.json();
+      const resData = await apiRes.json().catch(() => ({}));
       if (!apiRes.ok || !resData.success) {
-        return false;
+        if (apiRes.status === 403 && resData?.error_code === 'INSUFFICIENT_WALLET_BALANCE') {
+          return {
+            success: false,
+            message: resData.message || 'Solde prépayé insuffisant pour poursuivre cette livraison.',
+            errorCode: 'INSUFFICIENT_WALLET_BALANCE',
+            walletBlock: resData as WalletMissionBlockInfo,
+          };
+        }
+        return {
+          success: false,
+          message: resData?.message || resData?.error || 'Impossible de mettre à jour le statut.',
+          errorCode: resData?.error_code,
+        };
       }
 
       const updatedOrder = resData.order as Order;
@@ -1678,9 +1724,9 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         )
       );
       broadcastRealtimeEvent('order_status_updated', { orderId, newStatus });
-      return true;
+      return { success: true };
     } catch {
-      return false;
+      return { success: false, message: 'Erreur réseau lors de la mise à jour du statut.' };
     }
   };
 
@@ -1705,7 +1751,15 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   // Atomic server-verified mission acceptance
-  const acceptMission = async (orderId: string, courierId: string): Promise<{ success: boolean; message: string }> => {
+  const acceptMission = async (
+    orderId: string,
+    courierId: string
+  ): Promise<{
+    success: boolean;
+    message: string;
+    errorCode?: string;
+    walletBlock?: WalletMissionBlockInfo;
+  }> => {
     const token = await getAuthToken();
     if (!token) {
       return {
@@ -1743,6 +1797,14 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       const resData = await response.json().catch(() => ({}));
       if (!response.ok || !resData.success) {
+        if (response.status === 403 && resData?.error_code === 'INSUFFICIENT_WALLET_BALANCE') {
+          return {
+            success: false,
+            message: resData.message || 'Solde prépayé insuffisant : dépôt 20 % Orange Money requis.',
+            errorCode: 'INSUFFICIENT_WALLET_BALANCE',
+            walletBlock: resData as WalletMissionBlockInfo,
+          };
+        }
         await refreshFromSupabase();
         const fallbackMsg =
           response.status === 401
@@ -1751,6 +1813,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return {
           success: false,
           message: resData.message || resData.error || fallbackMsg,
+          errorCode: resData?.error_code,
         };
       }
 
@@ -1916,12 +1979,17 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!currentUser || currentUser.role !== 'admin') {
       return { success: false, error: 'Action réservée à l’administrateur.' };
     }
-    const nextRule: DeliveryPricingRule = {
+    const mergedRule: DeliveryPricingRule = {
       ...pricingRule,
       ...patch,
       pricing_configured_by_admin: true,
     };
-    setPricingRule(nextRule);
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      String(mergedRule.id || '').trim()
+    );
+    const payloadToSend = isUuid
+      ? mergedRule
+      : (({ id: _ignored, ...rest }) => rest)(mergedRule);
 
     const token = await getAuthToken();
     if (!token) {
@@ -1934,15 +2002,13 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify(nextRule),
+        body: JSON.stringify(payloadToSend),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.success) {
         return { success: false, error: data.error || 'Échec de mise à jour des tarifs.' };
       }
-      if (data.pricingRule) {
-        setPricingRule((prev) => ({ ...prev, ...data.pricingRule }));
-      }
+      setPricingRule((prev) => ({ ...prev, ...mergedRule, ...(data.pricingRule || {}) }));
       setPricingConfigured(true);
       broadcastRealtimeEvent('pricing_updated', {});
       return { success: true };

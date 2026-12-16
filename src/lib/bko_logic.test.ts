@@ -17,6 +17,7 @@ import {
   computeCourierFinancialLedger,
   computeOrderCommissionSplit,
   computePlatformRevenueSummary,
+  computeReservedInProgressCommissionFcfa,
 } from './commission';
 import { Order, PaymentRecord, ExpenseRecord } from '../types';
 import {
@@ -53,6 +54,9 @@ import {
 import {
   isPricingRuleConfigured,
   calculateRealOrderQuote,
+  isValidUuid,
+  decodeDeliveryPricingRow,
+  buildLegacyZonePricingRow,
 } from './pricingEngine';
 import {
   isSafeOrderPhotoPath,
@@ -1862,5 +1866,92 @@ test('mediaValidation safely validates order item photos and blocks path travers
   assert.ok((validPng.buffer?.byteLength || 0) > 10);
 });
 
+test('pricingEngine encodes and decodes legacy zone delivery_pricing schema without losing any field and validates UUIDs', () => {
+  assert.equal(isValidUuid('price-default-bko'), false);
+  assert.equal(isValidUuid('550e8400-e29b-41d4-a716-446655440000'), true);
 
+  const sampleRule = {
+    id: '550e8400-e29b-41d4-a716-446655440000',
+    name: 'Grille Standard Bamako Logistics',
+    base_fee_fcfa: 1000,
+    price_per_km_fcfa: 100,
+    river_crossing_fee_fcfa: 500,
+    extra_weight_per_kg_fcfa: 300,
+    free_weight_kg: 2,
+    peripherie_extra_fcfa: 1000,
+    volume_surcharge_fcfa: 500,
+    volume_threshold_cm3: 50000,
+    immediate_fee_fcfa: 0,
+    scheduled_fee_fcfa: 200,
+    extra_service_fee_fcfa: 500,
+    min_order_fee_fcfa: 1000,
+    pricing_configured_by_admin: true,
+    is_active: true,
+    updated_at: '2026-12-16T12:00:00.000Z',
+  };
+
+  const legacyDbRow = buildLegacyZonePricingRow(sampleRule);
+  assert.equal(legacyDbRow.id, sampleRule.id);
+  assert.equal(legacyDbRow.from_commune, 'Grille Standard Bamako Logistics');
+  assert.equal(legacyDbRow.distance_km, 5);
+  assert.equal(legacyDbRow.duration_min, 25);
+
+  const decoded = decodeDeliveryPricingRow({ ...legacyDbRow, created_at: '2026-12-16T12:00:00.000Z' });
+  assert.ok(decoded);
+  assert.equal(decoded?.name, 'Grille Standard Bamako Logistics');
+  assert.equal(decoded?.river_crossing_fee_fcfa, 500);
+  assert.equal(decoded?.extra_weight_per_kg_fcfa, 300);
+  assert.equal(decoded?.peripherie_extra_fcfa, 1000);
+  assert.equal(decoded?.price_per_km_fcfa, 100);
+  assert.equal(decoded?.volume_surcharge_fcfa, 500);
+  assert.equal(decoded?.scheduled_fee_fcfa, 200);
+  assert.equal(decoded?.extra_service_fee_fcfa, 500);
+  assert.equal(decoded?.min_order_fee_fcfa, 1000);
+  assert.equal(decoded?.pricing_configured_by_admin, true);
+});
+
+test('commission engine computes reserved in-progress commissions and exact Orange Money minimum deposit', () => {
+  const reserved = computeReservedInProgressCommissionFcfa({
+    courierId: 'cour-1',
+    courierCommissionPercent: 80,
+    orders: [
+      { id: 'o-1', courier_id: 'cour-1', status: 'en_livraison', payment_method: 'especes', delivery_fee_fcfa: 2000 }, // 400
+      { id: 'o-2', courier_id: 'cour-1', status: 'recuperation_effectuee', payment_method: 'especes', delivery_fee_fcfa: 1500 }, // 300
+      { id: 'o-3', courier_id: 'cour-1', status: 'livree', payment_method: 'especes', delivery_fee_fcfa: 5000 }, // ignored (already in ledger)
+      { id: 'o-4', courier_id: 'cour-1', status: 'en_livraison', payment_method: 'orange_money', delivery_fee_fcfa: 5000 }, // ignored (OM prepaid)
+    ],
+  });
+  assert.equal(reserved, 700);
+
+  const reservedExcludingO1 = computeReservedInProgressCommissionFcfa({
+    courierId: 'cour-1',
+    courierCommissionPercent: 80,
+    excludeOrderId: 'o-1',
+    orders: [
+      { id: 'o-1', courier_id: 'cour-1', status: 'en_livraison', payment_method: 'especes', delivery_fee_fcfa: 2000 },
+      { id: 'o-2', courier_id: 'cour-1', status: 'recuperation_effectuee', payment_method: 'especes', delivery_fee_fcfa: 1500 },
+    ],
+  });
+  assert.equal(reservedExcludingO1, 300);
+
+  // Balance 1000 - 300 reserved = 700 available. New course 2000 (20% = 400) leaves 300 < 500 threshold -> blocked, needs 200 (clamped to min 400 platform share? wait: 500 + 400 - 700 = 200, max with 400 = 400)
+  const gate = canAcceptCashMissionWithWallet({
+    paymentMethod: 'especes',
+    deliveryFeeFcfa: 2000,
+    courierCommissionPercent: 80,
+    walletBalanceFcfa: 1000,
+    reservedInProgressCommissionFcfa: 300,
+    policy: {
+      requirePositiveWalletForCash: true,
+      minWalletBalanceFcfa: 500,
+      ownerOrangeMoneyNumber: '+22382403233',
+    },
+  });
+  assert.equal(gate.allowed, false);
+  assert.equal(gate.availableBalanceFcfa, 700);
+  assert.equal(gate.projectedBalanceFcfa, 300);
+  assert.equal(gate.requiredPlatformShareFcfa, 400);
+  assert.equal(gate.minimumDepositRequiredFcfa, 400);
+  assert.match(gate.reason || '', /\+22382403233/);
+});
 

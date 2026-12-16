@@ -7,9 +7,50 @@ export const MAX_COURIER_COMMISSION_PERCENT = 95;
 
 export type WalletEventType =
   | 'wallet_topup'
+  | 'wallet_topup_request'
   | 'courier_payout'
   | 'cash_commission_settlement'
   | 'wallet_policy';
+
+export type WalletTopupRequestStatus = 'pending' | 'approved' | 'rejected';
+
+export interface CourierTopupRequest {
+  id: string;
+  courier_id: string;
+  courier_name: string;
+  courier_phone: string;
+  order_id?: string;
+  order_tracking?: string;
+  amount_fcfa: number;
+  required_commission_fcfa?: number;
+  sender_orange_money_number: string;
+  recipient_orange_money_number: string;
+  transaction_reference: string;
+  note?: string;
+  status: WalletTopupRequestStatus;
+  approved_amount_fcfa?: number;
+  rejection_reason?: string;
+  reviewed_by?: string;
+  reviewed_at?: string;
+  created_at: string;
+}
+
+export interface WalletMissionBlockInfo {
+  message: string;
+  orderId: string;
+  trackingNumber?: string;
+  deliveryFeeFcfa: number;
+  courierRatePercent: number;
+  platformRatePercent: number;
+  requiredPlatformShareFcfa: number;
+  walletBalanceFcfa: number;
+  reservedInProgressCommissionFcfa: number;
+  availableBalanceFcfa: number;
+  minWalletBalanceFcfa: number;
+  minimumDepositRequiredFcfa: number;
+  ownerOrangeMoneyNumber: string;
+  pendingDeposit?: CourierTopupRequest | null;
+}
 
 export interface CourierWalletEvent {
   id: string;
@@ -282,44 +323,90 @@ export function computePlatformRevenueSummary(params: {
   };
 }
 
+export function computeReservedInProgressCommissionFcfa(params: {
+  courierId: string;
+  orders: Array<Pick<Order, 'id' | 'courier_id' | 'status' | 'payment_method' | 'delivery_fee_fcfa'>>;
+  courierCommissionPercent?: number | null;
+  excludeOrderId?: string;
+}): number {
+  const rate = clampCourierCommissionPercent(params.courierCommissionPercent);
+  let reserved = 0;
+  for (const ord of params.orders) {
+    if (ord.courier_id !== params.courierId) continue;
+    if (params.excludeOrderId && ord.id === params.excludeOrderId) continue;
+    if (ord.status === 'livree' || ord.status === 'annulee') continue;
+    if (ord.payment_method !== 'especes') continue;
+    const split = computeOrderCommissionSplit(ord.delivery_fee_fcfa, rate);
+    reserved += split.platformShareFcfa;
+  }
+  return reserved;
+}
+
 export function canAcceptCashMissionWithWallet(params: {
   paymentMethod: string;
+  paymentStatus?: string;
   deliveryFeeFcfa: number;
   courierCommissionPercent: number;
   walletBalanceFcfa: number;
+  reservedInProgressCommissionFcfa?: number;
   policy: WalletPolicyConfig;
 }): {
   allowed: boolean;
   requiredPlatformShareFcfa: number;
+  availableBalanceFcfa: number;
   projectedBalanceFcfa: number;
+  minimumDepositRequiredFcfa: number;
+  courierRatePercent: number;
+  platformRatePercent: number;
   reason?: string;
 } {
   const split = computeOrderCommissionSplit(
     params.deliveryFeeFcfa,
     params.courierCommissionPercent
   );
-  const projectedBalanceFcfa = params.walletBalanceFcfa - split.platformShareFcfa;
+  const reserved = Math.max(0, Math.round(Number(params.reservedInProgressCommissionFcfa) || 0));
+  const availableBalanceFcfa = params.walletBalanceFcfa - reserved;
+  const projectedBalanceFcfa = availableBalanceFcfa - split.platformShareFcfa;
 
   if (!params.policy.requirePositiveWalletForCash || params.paymentMethod !== 'especes') {
     return {
       allowed: true,
       requiredPlatformShareFcfa: split.platformShareFcfa,
+      availableBalanceFcfa,
       projectedBalanceFcfa,
+      minimumDepositRequiredFcfa: 0,
+      courierRatePercent: split.courierRatePercent,
+      platformRatePercent: split.platformRatePercent,
     };
   }
 
   if (projectedBalanceFcfa < params.policy.minWalletBalanceFcfa) {
+    const shortfall = Math.max(
+      split.platformShareFcfa,
+      Math.ceil(params.policy.minWalletBalanceFcfa + split.platformShareFcfa - availableBalanceFcfa)
+    );
+    const omHint = params.policy.ownerOrangeMoneyNumber
+      ? ` au numéro Orange Money ${params.policy.ownerOrangeMoneyNumber}`
+      : ' à l’administration';
     return {
       allowed: false,
       requiredPlatformShareFcfa: split.platformShareFcfa,
+      availableBalanceFcfa,
       projectedBalanceFcfa,
-      reason: `Solde prépayé insuffisant (${params.walletBalanceFcfa.toLocaleString('fr-FR')} FCFA) pour couvrir la commission plateforme de ${split.platformShareFcfa.toLocaleString('fr-FR')} FCFA (${split.platformRatePercent} %). Rechargez votre compte auprès de l’administrateur.`,
+      minimumDepositRequiredFcfa: shortfall,
+      courierRatePercent: split.courierRatePercent,
+      platformRatePercent: split.platformRatePercent,
+      reason: `Livraison bloquée : vous devez d’abord envoyer la commission de ${split.platformShareFcfa.toLocaleString('fr-FR')} FCFA (${split.platformRatePercent} %)${omHint} (dépôt minimum requis : ${shortfall.toLocaleString('fr-FR')} FCFA pour couvrir la course et le seuil minimum) puis attendre la validation de l’administrateur.`,
     };
   }
 
   return {
     allowed: true,
     requiredPlatformShareFcfa: split.platformShareFcfa,
+    availableBalanceFcfa,
     projectedBalanceFcfa,
+    minimumDepositRequiredFcfa: 0,
+    courierRatePercent: split.courierRatePercent,
+    platformRatePercent: split.platformRatePercent,
   };
 }

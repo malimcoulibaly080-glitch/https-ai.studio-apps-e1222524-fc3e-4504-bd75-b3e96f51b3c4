@@ -6,6 +6,103 @@ import type {
 } from '../types/index.ts';
 import { estimateBamakoDistanceAndDuration } from './zones.ts';
 
+export const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isValidUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID_PATTERN.test(value.trim());
+}
+
+export const BKO_PRICING_META_PREFIX = '__bko_rule_v2__:';
+
+export function decodeDeliveryPricingRow(raw: any): DeliveryPricingRule | null {
+  if (!raw || typeof raw !== 'object') return null;
+
+  let meta: Record<string, any> | null = null;
+  if (typeof raw.to_commune === 'string' && raw.to_commune.startsWith(BKO_PRICING_META_PREFIX)) {
+    try {
+      const parsed = JSON.parse(raw.to_commune.slice(BKO_PRICING_META_PREFIX.length));
+      if (parsed && typeof parsed === 'object') {
+        meta = parsed;
+      }
+    } catch {
+      // ignore malformed metadata
+    }
+  }
+
+  const numOr = (val: unknown, fallback: number): number => {
+    const n = Number(val);
+    return Number.isFinite(n) && n >= 0 ? n : fallback;
+  };
+
+  const fromName =
+    typeof raw.from_commune === 'string' && raw.from_commune.trim() && raw.from_commune.trim() !== 'Toutes communes'
+      ? raw.from_commune.trim()
+      : '';
+
+  const decodedName =
+    (typeof meta?.name === 'string' && meta.name.trim()) ||
+    (typeof raw.name === 'string' && raw.name.trim()) ||
+    fromName ||
+    'Grille Officielle BKO-Livraison';
+
+  return {
+    id: typeof raw.id === 'string' ? raw.id : '',
+    name: decodedName,
+    base_fee_fcfa: numOr(raw.base_fee_fcfa, 1000),
+    price_per_km_fcfa: numOr(raw.price_per_km_fcfa, 0),
+    river_crossing_fee_fcfa: numOr(raw.river_crossing_fee_fcfa ?? meta?.river_crossing_fee_fcfa, 500),
+    extra_weight_per_kg_fcfa: numOr(raw.extra_weight_per_kg_fcfa ?? meta?.extra_weight_per_kg_fcfa, 250),
+    free_weight_kg: numOr(raw.free_weight_kg, 2),
+    peripherie_extra_fcfa: numOr(raw.peripherie_extra_fcfa ?? meta?.peripherie_extra_fcfa, 1000),
+    volume_surcharge_fcfa: numOr(raw.volume_surcharge_fcfa, 0),
+    volume_threshold_cm3: numOr(raw.volume_threshold_cm3, 50000),
+    immediate_fee_fcfa: numOr(raw.immediate_fee_fcfa, 0),
+    scheduled_fee_fcfa: numOr(raw.scheduled_fee_fcfa, 0),
+    extra_service_fee_fcfa: numOr(raw.extra_service_fee_fcfa, 0),
+    min_order_fee_fcfa: numOr(raw.min_order_fee_fcfa, 0),
+    pricing_configured_by_admin: Boolean(raw.pricing_configured_by_admin),
+    is_active: raw.is_active !== false,
+    updated_at:
+      (typeof raw.updated_at === 'string' && raw.updated_at) ||
+      (typeof meta?.updated_at === 'string' && meta.updated_at) ||
+      (typeof raw.created_at === 'string' && raw.created_at) ||
+      undefined,
+  };
+}
+
+export function buildLegacyZonePricingRow(
+  rule: DeliveryPricingRule,
+  options?: { includeId?: boolean }
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    from_commune: rule.name || 'Grille Officielle BKO-Livraison',
+    to_commune: `${BKO_PRICING_META_PREFIX}${JSON.stringify({
+      name: rule.name || 'Grille Officielle BKO-Livraison',
+      river_crossing_fee_fcfa: rule.river_crossing_fee_fcfa ?? 500,
+      extra_weight_per_kg_fcfa: rule.extra_weight_per_kg_fcfa ?? 250,
+      peripherie_extra_fcfa: rule.peripherie_extra_fcfa ?? 1000,
+      updated_at: rule.updated_at || new Date().toISOString(),
+    })}`,
+    base_fee_fcfa: rule.base_fee_fcfa ?? 1000,
+    distance_km: 5,
+    duration_min: 25,
+    price_per_km_fcfa: rule.price_per_km_fcfa ?? 0,
+    free_weight_kg: rule.free_weight_kg ?? 2,
+    volume_surcharge_fcfa: rule.volume_surcharge_fcfa ?? 0,
+    volume_threshold_cm3: rule.volume_threshold_cm3 ?? 50000,
+    immediate_fee_fcfa: rule.immediate_fee_fcfa ?? 0,
+    scheduled_fee_fcfa: rule.scheduled_fee_fcfa ?? 0,
+    extra_service_fee_fcfa: rule.extra_service_fee_fcfa ?? 0,
+    min_order_fee_fcfa: rule.min_order_fee_fcfa ?? 0,
+    pricing_configured_by_admin: rule.pricing_configured_by_admin !== false,
+    is_active: rule.is_active !== false,
+  };
+  if (options?.includeId !== false && isValidUuid(rule.id)) {
+    payload.id = rule.id.trim();
+  }
+  return payload;
+}
+
 export function isPricingRuleConfigured(rule: Partial<DeliveryPricingRule> | null | undefined): boolean {
   if (!rule || rule.is_active === false) return false;
   if (rule.pricing_configured_by_admin === true) return true;
